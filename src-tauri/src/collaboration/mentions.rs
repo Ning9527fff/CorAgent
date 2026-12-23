@@ -1,12 +1,87 @@
 use super::*;
 
-pub(super) fn message_recipients_with(store: &Store, group: &str, text: &str) -> Result<Vec<String>, String> {
+pub(super) fn message_recipients_with(
+    store: &Store,
+    group: &str,
+    text: &str,
+    default_target: &str,
+) -> Result<Vec<String>, String> {
     let named = named_mentions(store, group, text)?;
-    Ok(if named.is_empty() {
-        store.group(group)?.members
-    } else {
-        named
-    })
+    if !named.is_empty() {
+        return Ok(named);
+    }
+    let members = store.group(group)?.members;
+    // A reply to a multi-recipient message passes every original recipient, comma separated.
+    let defaults: Vec<String> = default_target
+        .split(',')
+        .filter(|target| members.iter().any(|member| member == target))
+        .map(str::to_owned)
+        .collect();
+    if !defaults.is_empty() {
+        return Ok(defaults);
+    }
+    let connection = store.connect()?;
+    if let Some(previous) = last_user_recipients(&connection, group)?
+        .into_iter()
+        .find(|recipient| members.iter().any(|member| member == recipient))
+    {
+        return Ok(vec![previous]);
+    }
+    Ok(members.into_iter().take(1).collect())
+}
+
+pub(super) fn last_user_recipients(
+    connection: &rusqlite::Connection,
+    group: &str,
+) -> Result<Vec<String>, String> {
+    let previous: Option<(String, String)> = connection
+        .query_row(
+            "SELECT item_id, COALESCE(agent,'') FROM codex_messages
+             WHERE conversation_id=?1 AND role='user'
+             ORDER BY sequence DESC LIMIT 1",
+            [group],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((item_id, agent)) = previous else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = connection
+        .prepare(
+            "SELECT DISTINCT target_agent FROM group_task_inputs
+             WHERE message_id=?1 AND source_agent='user'
+             ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([&item_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut targets = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    if targets.is_empty() && !agent.is_empty() {
+        targets.push(agent);
+    }
+    Ok(targets)
+}
+
+// Stored recipients for a user message: the inputs row(s) carry every explicit target.
+pub(super) fn stored_message_targets(
+    connection: &rusqlite::Connection,
+    task: &str,
+    message_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT DISTINCT target_agent FROM group_task_inputs
+             WHERE task_id=?1 AND message_id=?2 AND source_agent='user'
+             ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![task, message_id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 #[cfg(test)]
 pub(super) fn mentions(text: &str) -> Vec<String> {
@@ -20,17 +95,19 @@ pub(super) fn mentions(text: &str) -> Vec<String> {
 }
 #[cfg(test)]
 // Mentions in ordinary text wake members. Quoted material, code blocks and inline code do not.
-pub(super) fn message_recipients(text: &str, members: &[String]) -> Vec<String> {
+pub(super) fn message_recipients(text: &str, members: &[String], default_target: &str) -> Vec<String> {
     let targets: Vec<(String, String)> = [("@Codex", "codex"), ("@DeepSeek", "deepseek")]
         .into_iter()
         .filter(|(_, id)| members.iter().any(|member| member == id))
         .map(|(label, id)| (label.to_owned(), id.to_owned()))
         .collect();
     let named = mentions_with(text, &targets);
-    if named.is_empty() {
-        members.to_vec()
-    } else {
+    if !named.is_empty() {
         named
+    } else if members.iter().any(|member| member == default_target) {
+        vec![default_target.to_owned()]
+    } else {
+        members.iter().take(1).cloned().collect()
     }
 }
 

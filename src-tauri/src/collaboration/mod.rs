@@ -119,6 +119,66 @@ fn write_wait_notified() -> &'static Mutex<HashSet<(String, String, String)>> {
     WRITE_WAIT_NOTIFIED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+const WRITE_INTENT_KEYWORDS: &[&str] = &[
+    "修改", "改写", "修复", "实现", "重构", "编写", "新增文件", "删除文件", "写入", "写测试",
+    "改为", "替换", "edit ", "modify ", "implement ", "refactor ", "fix ", "patch ",
+];
+
+const HISTORICAL_CONTEXT_MARKERS: &[&str] = &[
+    "上一条", "上一轮", "上一次", "上次", "刚才", "刚刚", "此前", "之前", "前一条", "前面的",
+];
+const REASON_INQUIRY_MARKERS: &[&str] = &["为什么", "为何", "怎么回事", "什么原因"];
+
+fn is_pure_check_inquiry(lower: &str) -> bool {
+    let asks_why = REASON_INQUIRY_MARKERS
+        .iter()
+        .any(|kw| lower.contains(kw));
+    let asks_check = ["检查", "排查", "看一下", "看看", "?", "？"]
+        .iter()
+        .any(|kw| lower.contains(kw));
+    if !(asks_why && asks_check) {
+        return false;
+    }
+    if !HISTORICAL_CONTEXT_MARKERS
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    // Only the historical noun phrase's own "修复" immediately followed by a reason
+    // question may be skipped, and only once; every other write keyword stays active.
+    let mut filtered = String::with_capacity(lower.len());
+    for segment in lower.split_inclusive(|c: char| "，。；;！!？?、\n".contains(c)) {
+        let historical = HISTORICAL_CONTEXT_MARKERS
+            .iter()
+            .any(|kw| segment.contains(kw));
+        if !historical {
+            filtered.push_str(segment);
+            continue;
+        }
+        let mut cursor = 0;
+        let mut skipped_one = false;
+        while let Some(offset) = segment[cursor..].find("修复") {
+            let start = cursor + offset;
+            let end = start + "修复".len();
+            let eligible = !skipped_one
+                && HISTORICAL_CONTEXT_MARKERS
+                    .iter()
+                    .any(|kw| segment[..start].contains(kw))
+                && REASON_INQUIRY_MARKERS
+                    .iter()
+                    .any(|kw| segment[end..].starts_with(kw));
+            filtered.push_str(&segment[cursor..if eligible { start } else { end }]);
+            if eligible {
+                skipped_one = true;
+            }
+            cursor = end;
+        }
+        filtered.push_str(&segment[cursor..]);
+    }
+    !WRITE_INTENT_KEYWORDS.iter().any(|kw| filtered.contains(kw))
+}
+
 fn is_write_intent_text(raw: &str) -> bool {
     let body = decode_dispatch_return_to(raw).1;
     // For structured dispatch messages, inspect the mode tag and actual instruction after the template header.
@@ -154,12 +214,12 @@ fn is_write_intent_text(raw: &str) -> bool {
     {
         return false;
     }
-    [
-        "修改", "改写", "修复", "实现", "重构", "编写", "新增文件", "删除文件", "写入", "写测试",
-        "改为", "替换", "edit ", "modify ", "implement ", "refactor ", "fix ", "patch ",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+    if is_pure_check_inquiry(&lower) {
+        return false;
+    }
+    WRITE_INTENT_KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(kw))
 }
 
 fn member_input_text(
@@ -218,6 +278,277 @@ fn current_is_write_task(store: &Store, current: &Task) -> Result<bool, String> 
     Ok(is_write_intent_text(&own_text))
 }
 
+fn session_table_for_agent(
+    connection: &rusqlite::Connection,
+    agent: &str,
+) -> Result<Option<&'static str>, String> {
+    let provider: Option<String> = connection
+        .query_row("SELECT provider_kind FROM agents WHERE id=?1", [agent], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(provider.as_deref().and_then(|kind| match kind {
+        "codex" => Some("codex_sessions"),
+        "deepseek" => Some("deepseek_sessions"),
+        "gemini" => Some("gemini_sessions"),
+        "antigravity" => Some("antigravity_sessions"),
+        "claude" => Some("claude_sessions"),
+        "trae" => Some("trae_sessions"),
+        "api" => Some("api_sessions"),
+        _ => None,
+    }))
+}
+
+fn session_row(
+    connection: &rusqlite::Connection,
+    table: &str,
+    thread_id: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    if table == "deepseek_sessions" {
+        return connection
+            .query_row(
+                "SELECT status FROM deepseek_sessions WHERE thread_id=?1 LIMIT 1",
+                [thread_id],
+                |r| Ok((r.get::<_, String>(0)?, None)),
+            )
+            .optional()
+            .map_err(|e| e.to_string());
+    }
+    connection
+        .query_row(
+            &format!("SELECT status,turn_id FROM {table} WHERE thread_id=?1 LIMIT 1"),
+            [thread_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn session_row_by_conversation(
+    connection: &rusqlite::Connection,
+    table: &str,
+    conversation_id: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    if table == "deepseek_sessions" {
+        return connection
+            .query_row(
+                "SELECT status FROM deepseek_sessions WHERE conversation_id=?1 LIMIT 1",
+                [conversation_id],
+                |r| Ok((r.get::<_, String>(0)?, None)),
+            )
+            .optional()
+            .map_err(|e| e.to_string());
+    }
+    connection
+        .query_row(
+            &format!("SELECT status,turn_id FROM {table} WHERE conversation_id=?1 LIMIT 1"),
+            [conversation_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+// Whether a non-active session row proves that the member's execution stopped.
+// For a codex turn that actually started, "interrupted" written by this instance can mean
+// the cancel request returned before a terminal notification while the background turn
+// may still be running; only that execution's real terminal state proves it stopped.
+// Previous-instance rows are historical leftovers: without an active session there is
+// no evidence the old execution is still running.
+fn session_state_ended(
+    table: &str,
+    status: &str,
+    session_turn: Option<&str>,
+    member_turn: Option<&str>,
+    current_instance: bool,
+) -> bool {
+    if crate::codex::active(status) {
+        return false;
+    }
+    if !current_instance {
+        return true;
+    }
+    if table == "codex_sessions" && status == "interrupted" {
+        // A timed-out turn/start may have reached the server before either ID was saved.
+        return matches!((member_turn, session_turn), (Some(member), Some(session))
+            if !member.is_empty() && !session.is_empty() && member != session);
+    }
+    if table == "deepseek_sessions" {
+        return true;
+    }
+    match member_turn {
+        // A reused thread may still expose the previous turn's terminal status; only
+        // the same turn (or a legacy row without a recorded turn) proves this execution ended.
+        Some(turn) => session_turn == Some(turn),
+        None => true,
+    }
+}
+
+// Whether a provider snapshot proves that this member's execution has stopped.
+// A non-active Codex "interrupted" row with a recorded turn may have been written by an
+// earlier cancel request that returned before a terminal notification; it only proves the
+// execution stopped once the row belongs to another turn or another instance.
+fn snapshot_confirms_stopped(
+    connection: &rusqlite::Connection,
+    agent: &str,
+    session: &Value,
+    member_turn: Option<&str>,
+    current_instance_execution: bool,
+) -> Result<bool, String> {
+    let status = session["status"].as_str().unwrap_or("");
+    if codex::active(status) {
+        return Ok(false);
+    }
+    let Some(table) = session_table_for_agent(connection, agent)? else {
+        return Ok(true);
+    };
+    if table != "codex_sessions" {
+        return Ok(true);
+    }
+    let session_turn = session["turn_id"]
+        .as_str()
+        .filter(|turn| !turn.is_empty());
+    Ok(session_state_ended(
+        table,
+        status,
+        session_turn,
+        member_turn,
+        current_instance_execution,
+    ))
+}
+
+fn member_origin_is_current_instance(
+    connection: &rusqlite::Connection,
+    current: &Task,
+) -> Result<bool, String> {
+    let current_instance: String = connection
+        .query_row("SELECT instance_id FROM app_controls WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    let owner_instance: Option<String> = match current.pending_source_message.as_deref() {
+        Some(message) => connection
+            .query_row(
+                "SELECT owner_instance FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND message_id=?3 ORDER BY id DESC LIMIT 1",
+                params![current.id, current.current_agent, message],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten(),
+        None => connection
+            .query_row(
+                "SELECT owner_instance FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 ORDER BY id DESC LIMIT 1",
+                params![current.id, current.current_agent],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten(),
+    };
+    Ok(match owner_instance {
+        Some(owner) => owner == current_instance,
+        None => true,
+    })
+}
+
+fn member_attempt_holds_write_lock(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    conversation_id: &str,
+    agent: &str,
+    source_message: Option<&str>,
+    member_turn: Option<&str>,
+) -> Result<bool, String> {
+    let Some(attempt) = (if let Some(message) = source_message {
+        connection
+            .query_row(
+                "SELECT a.phase,COALESCE(a.native_run_id,''),COALESCE(i.owner_instance,'')
+                 FROM group_task_inputs i JOIN agent_attempts a ON a.id=i.attempt_id
+                 WHERE i.task_id=?1 AND i.target_agent=?2 AND i.message_id=?3
+                 ORDER BY i.id DESC LIMIT 1",
+                params![task_id, agent, message],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    }) else {
+        return Ok(false);
+    };
+    let (phase, native_run_id, owner_instance) = attempt;
+    if !matches!(phase.as_str(), "launching" | "running" | "interrupted_unknown") {
+        return Ok(false);
+    }
+    let current_instance: String = connection
+        .query_row("SELECT instance_id FROM app_controls WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    let current_instance_execution = owner_instance == current_instance;
+    let Some(table) = session_table_for_agent(connection, agent)? else {
+        return Ok(current_instance_execution && !native_run_id.is_empty());
+    };
+    if !native_run_id.is_empty() {
+        if let Some((status, session_turn)) = session_row(connection, table, &native_run_id)? {
+            return Ok(!session_state_ended(
+                table,
+                &status,
+                session_turn.as_deref(),
+                member_turn,
+                current_instance_execution,
+            ));
+        }
+        // The session row is keyed by conversation, so a new thread or a restart can
+        // drop the old thread row; fall through to the runtime conversation check.
+    }
+    let runtime_conversation: Option<String> = connection
+        .query_row(
+            "SELECT runtime_conversation_id FROM agent_sessions WHERE agent_id=?1 AND conversation_id=?2",
+            params![agent, conversation_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .or_else(|| {
+            matches!(agent, "codex" | "deepseek").then(|| conversation_id.to_owned())
+        });
+    if table == "codex_sessions" && current_instance_execution && !native_run_id.is_empty() {
+        // A missing original thread cannot be confirmed by another thread's result.
+        return Ok(true);
+    }
+    let Some(runtime_conversation) = runtime_conversation else {
+        return Ok(false);
+    };
+    let Some((status, session_turn)) =
+        session_row_by_conversation(connection, table, &runtime_conversation)?
+    else {
+        return Ok(false);
+    };
+    if crate::codex::active(&status) {
+        // Only a matching turn (or no recorded turn) ties the active session to this execution.
+        return Ok(match (member_turn, session_turn.as_deref()) {
+            (Some(member), Some(session)) => member == session,
+            _ => true,
+        });
+    }
+    Ok(!session_state_ended(
+        table,
+        &status,
+        session_turn.as_deref(),
+        member_turn,
+        current_instance_execution,
+    ))
+}
+
 fn workspace_write_conflict_holder(
     store: &Store,
     current: &Task,
@@ -232,12 +563,12 @@ fn workspace_write_conflict_holder(
     let connection = store.connect()?;
     let mut statement = connection
         .prepare(
-            "SELECT m.task_id, m.agent, m.source_message
+            "SELECT m.task_id, m.agent, m.source_message, m.status, m.turn_id, t.status, t.conversation_id
              FROM group_task_members m
              JOIN group_tasks t ON t.id = m.task_id
-             WHERE m.status = 'running'
-               AND t.workspace_path = ?1
+             WHERE t.workspace_path = ?1
                AND NOT (m.task_id = ?2 AND m.agent = ?3)
+               AND m.status IN ('running','blocked')
              ORDER BY m.agent",
         )
         .map_err(|e| e.to_string())?;
@@ -247,12 +578,41 @@ fn workspace_write_conflict_holder(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     for row in rows {
-        let (other_task_id, other_agent, other_msg) = row.map_err(|e| e.to_string())?;
+        let (
+            other_task_id,
+            other_agent,
+            other_msg,
+            other_member_status,
+            other_turn,
+            other_task_status,
+            other_conversation,
+        ) = row.map_err(|e| e.to_string())?;
         if !agent_has_file_tools(&connection, &other_agent)? {
+            continue;
+        }
+        let holds_lock = if other_member_status == "running"
+            && matches!(other_task_status.as_str(), "running" | "paused" | "cancelling")
+        {
+            true
+        } else {
+            member_attempt_holds_write_lock(
+                &connection,
+                &other_task_id,
+                &other_conversation,
+                &other_agent,
+                other_msg.as_deref(),
+                other_turn.as_deref(),
+            )?
+        };
+        if !holds_lock {
             continue;
         }
         if let Some(other_text) =
@@ -465,6 +825,19 @@ fn member_status(
     Ok(())
 }
 
+// Keep the execution's turn while blocked so the write-lock query can tell whether
+// the same execution later ended before releasing mutual exclusion.
+fn member_blocked_status(store: &Store, current: &Task, error: &str) -> Result<(), String> {
+    store
+        .connect()?
+        .execute(
+            "UPDATE group_task_members SET status='blocked',error=?3,thread_id=NULL,pending_prompt='' WHERE task_id=?1 AND agent=?2",
+            params![current.id, current.current_agent, error],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn task(store: &Store, id: &str) -> Result<Task, String> {
     store
         .connect()?
@@ -523,13 +896,39 @@ pub fn recover(store: &Store) -> Result<(), String> {
         UPDATE agent_attempts SET phase='interrupted_unknown',error='应用已退出，执行副作用未知。' WHERE phase IN ('launching','running');
         UPDATE group_tasks SET status='interrupted',error='上次执行的副作用未知，请核对文件后重新指派。' WHERE status IN ('running','paused','cancelling') AND EXISTS(SELECT 1 FROM group_task_inputs i JOIN agent_attempts a ON a.id=i.attempt_id WHERE i.task_id=group_tasks.id AND a.phase='interrupted_unknown');
         UPDATE group_task_steps SET status='interrupted',finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE status='running' AND NOT EXISTS(SELECT 1 FROM group_task_inputs i JOIN agent_attempts a ON a.id=i.attempt_id WHERE i.task_id=group_task_steps.task_id AND i.target_agent=group_task_steps.agent AND i.message_id=group_task_steps.source_message AND a.phase='completed');
-        UPDATE group_task_members SET status='interrupted',error='上次执行结果未知。',thread_id=NULL,turn_id=NULL,pending_prompt='' WHERE status='running' AND NOT EXISTS(SELECT 1 FROM group_task_inputs i JOIN agent_attempts a ON a.id=i.attempt_id WHERE i.task_id=group_task_members.task_id AND i.target_agent=group_task_members.agent AND i.message_id=group_task_members.source_message AND a.phase='completed');
-        UPDATE group_task_members SET status='idle',pending_prompt='',source_message=NULL WHERE status='starting' AND task_id IN (SELECT id FROM group_tasks WHERE status IN ('running','paused'));
-        UPDATE group_task_inputs SET status='interrupted_unknown' WHERE attempt_id IN (SELECT id FROM agent_attempts WHERE phase='interrupted_unknown');
+        UPDATE group_task_members SET status='interrupted',error='上次执行结果未知。',thread_id=NULL,turn_id=NULL,pending_prompt='' WHERE status='running' AND task_id IN (SELECT id FROM group_tasks WHERE status IN ('running','paused','cancelling')) AND NOT EXISTS(SELECT 1 FROM group_task_inputs i JOIN agent_attempts a ON a.id=i.attempt_id WHERE i.task_id=group_task_members.task_id AND i.target_agent=group_task_members.agent AND i.message_id=group_task_members.source_message AND a.phase='completed');
         UPDATE group_tasks SET status='interrupted',error='旧版运行结果未知，请核对文件后重新指派。' WHERE status IN ('running','paused','cancelling') AND EXISTS(SELECT 1 FROM group_task_members m WHERE m.task_id=group_tasks.id AND m.status='interrupted');
         UPDATE group_tasks SET status='cancelled' WHERE status='cancelling';
+        UPDATE group_task_members SET status='idle',pending_prompt='',source_message=NULL WHERE status='starting' AND task_id IN (SELECT id FROM group_tasks WHERE status IN ('running','paused'));
+        UPDATE group_task_members SET status='interrupted',error=COALESCE(error,'上次执行结果未知。'),thread_id=NULL,turn_id=NULL,pending_prompt='' WHERE status IN ('running','starting') AND task_id IN (SELECT id FROM group_tasks WHERE status='interrupted');
+        UPDATE group_task_members SET status='cancelled',thread_id=NULL,turn_id=NULL,pending_prompt='' WHERE status IN ('running','starting') AND task_id IN (SELECT id FROM group_tasks WHERE status='cancelled');
+        UPDATE group_task_members SET status='completed',thread_id=NULL,turn_id=NULL,pending_prompt='' WHERE status IN ('running','starting') AND task_id IN (SELECT id FROM group_tasks WHERE status='completed');
+        UPDATE group_task_inputs SET status='interrupted_unknown' WHERE attempt_id IN (SELECT id FROM agent_attempts WHERE phase='interrupted_unknown');
+        UPDATE group_task_inputs SET status='delivered' WHERE status='cancelling';
         UPDATE group_task_inputs SET status='cancelled' WHERE task_id IN (SELECT id FROM group_tasks WHERE status IN ('cancelled','completed')) AND status IN ('queued','selected');").map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+/// Every member each user message was actually delivered to, keyed by message id.
+pub(crate) fn user_message_recipients(
+    connection: &rusqlite::Connection,
+    conversation: &str,
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    let mut statement = connection
+        .prepare("SELECT i.message_id,i.target_agent FROM group_task_inputs i JOIN group_tasks t ON t.id=i.task_id WHERE t.conversation_id=?1 AND i.source_agent='user' ORDER BY i.id")
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([conversation], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut recipients = std::collections::HashMap::<String, Vec<String>>::new();
+    for row in rows {
+        let (message, agent) = row.map_err(|e| e.to_string())?;
+        let targets = recipients.entry(message).or_default();
+        if !targets.contains(&agent) {
+            targets.push(agent);
+        }
+    }
+    Ok(recipients)
 }
 
 fn member_ids(store: &Store, task: &str) -> Result<Vec<String>, String> {
@@ -723,6 +1122,10 @@ pub fn start_instances_with_wiki_refs(
     if text.trim().is_empty() || text.len() > 20_000 {
         return Err("群消息请填写 1–20000 字节，较大材料请放在项目文件中。".into());
     }
+    let default_target = first;
+    // Callers may pass several recipients or "all" (schedules); resolve before validating.
+    let recipients = message_recipients_with(store, group, text, default_target)?;
+    let first = recipients.first().ok_or("群内没有可用成员。")?.as_str();
     store.validate_group_target(group, first)?;
     store.ensure_session_open(group)?;
     let previous = latest(store, group)?;
@@ -745,6 +1148,7 @@ pub fn start_instances_with_wiki_refs(
     enqueue_group_user_message(
         store,
         group,
+        default_target,
         codex_model,
         deepseek_model,
         text,
@@ -758,6 +1162,7 @@ pub fn start_instances_with_wiki_refs(
 fn enqueue_group_user_message(
     store: &Store,
     group: &str,
+    default_target: &str,
     codex_model: &str,
     deepseek_model: &str,
     text: &str,
@@ -765,7 +1170,7 @@ fn enqueue_group_user_message(
     wiki_refs: Option<&[crate::wiki::ExplicitWikiRef]>,
     previous: Option<Task>,
 ) -> Result<Value, String> {
-    let recipients = message_recipients_with(store, group, text)?;
+    let recipients = message_recipients_with(store, group, text, default_target)?;
     for recipient in &recipients {
         store.validate_group_target(group, recipient)?;
         let model = models.get(recipient).map(String::as_str).unwrap_or("");
@@ -787,9 +1192,7 @@ fn enqueue_group_user_message(
     {
         return Err("正在停止，请等待进程清理完成后发送。".into());
     }
-    let named = named_mentions(store, group, text)?;
     let group_members = store.group(group)?.members;
-    let is_broadcast = named.is_empty() || recipients.len() >= group_members.len();
     let id = continuing
         .map(|task| task.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -809,55 +1212,21 @@ fn enqueue_group_user_message(
     let mut cancelled_total: usize = 0;
     let mut cancelled_agents: Vec<String> = Vec::new();
     if continuing.is_some() {
-        if is_broadcast {
-            tx.execute(
-                "UPDATE group_tasks SET generation=generation+1, max_turns=?2 WHERE id=?1",
-                params![id, dispatch::DEFAULT_DISCUSSION_ROUNDS],
-            )
-            .map_err(|e| e.to_string())?;
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT target_agent, COUNT(*)
-                         FROM group_task_inputs
-                         WHERE task_id=?1 AND status IN ('queued','selected') AND source_agent!='user'
-                         GROUP BY target_agent
-                         ORDER BY target_agent",
-                    )
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map([&id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
-                    })
-                    .map_err(|e| e.to_string())?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| e.to_string())?;
-                for (agent, count) in rows {
-                    cancelled_total += count;
-                    cancelled_agents.push(agent);
-                }
-            }
-            // Cancel all queued/selected inputs (including receipts and any stale queued items).
-            tx.execute(
-                "UPDATE group_task_inputs SET status='cancelled'
-                 WHERE task_id=?1 AND status IN ('queued','selected')",
-                [&id],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            for recipient in &recipients {
-                let cancelled = tx
-                    .execute(
-                        "UPDATE group_task_inputs SET status='cancelled'
-                         WHERE task_id=?1 AND target_agent=?2 AND status='queued'
-                           AND source_agent!='user' AND resume_input_id IS NULL",
-                        params![id, recipient],
-                    )
-                    .map_err(|e| e.to_string())?;
-                if cancelled > 0 {
-                    cancelled_total += cancelled;
-                    cancelled_agents.push(recipient.clone());
-                }
+        // Only the addressed members' pending (not yet started) agent inputs are discarded.
+        // Running turns and other members' work are left untouched; new user messages never
+        // bump generation or cancel outputs for members the user did not address.
+        for recipient in &recipients {
+            let cancelled = tx
+                .execute(
+                    "UPDATE group_task_inputs SET status='cancelled'
+                     WHERE task_id=?1 AND target_agent=?2 AND status='queued'
+                       AND source_agent!='user' AND resume_input_id IS NULL",
+                    params![id, recipient],
+                )
+                .map_err(|e| e.to_string())?;
+            if cancelled > 0 {
+                cancelled_total += cancelled;
+                cancelled_agents.push(recipient.clone());
             }
         }
     }
@@ -929,15 +1298,13 @@ pub fn start_scheduler(app: &tauri::AppHandle) {
                         }
                         Err(error) => {
                             if let Ok(current) = task(&store, &id) {
-                                let _ = stop_members_with(&store, &id, &|member| {
+                                let reason = match stop_members_with(&store, &id, &|member| {
                                     cancel_member(&app, &store, member)
-                                });
-                                let _ = change(
-                                    &store,
-                                    &current,
-                                    "interrupted",
-                                    &format!("自动协作停止：{error}。请核对执行记录后处理。"),
-                                );
+                                }) {
+                                    Ok(()) => format!("自动协作停止：{error}。请核对执行记录后处理。"),
+                                    Err(stop_error) => format!("自动协作停止：{error}；{stop_error}。请核对执行记录后处理。"),
+                                };
+                                let _ = change(&store, &current, "interrupted", &reason);
                                 crate::events::emit_conversation_sync(&current.conversation_id);
                             }
                         }
@@ -967,8 +1334,59 @@ fn provider_snapshot(
 
 fn cancel_member(app: &tauri::AppHandle, store: &Store, current: &Task) -> Result<(), String> {
     let session = provider_snapshot(app, store, current)?;
-    if session["status"].as_str().is_some_and(codex::active) {
-        crate::agents::cancel(app, store, &current.current_agent, &current.conversation_id)?;
+    let connection = store.connect()?;
+    let member_turn = current.turn_id.as_deref();
+    let current_instance_execution = member_origin_is_current_instance(&connection, current)?;
+    if session_table_for_agent(&connection, &current.current_agent)? == Some("codex_sessions")
+        && current_instance_execution
+        && (current.thread_id.as_deref().is_some_and(|id| session["thread_id"] != id)
+            || (session["status"].as_str().is_some_and(codex::active)
+                && member_turn.is_some_and(|id| session["turn_id"] != id)))
+    {
+        return Err("Codex 会话已变更，无法确认原执行已停止。".into());
+    }
+    if !session["status"].as_str().is_some_and(codex::active) {
+        if snapshot_confirms_stopped(
+            &connection,
+            &current.current_agent,
+            &session,
+            member_turn,
+            current_instance_execution,
+        )? {
+            return Ok(());
+        }
+        return Err("已发送取消请求，但未收到取消终态，执行可能仍在后台继续。".into());
+    }
+    if let Err(error) =
+        crate::agents::cancel(app, store, &current.current_agent, &current.conversation_id)
+    {
+        // The turn may have finished between the snapshot and the cancel request; only
+        // treat the error as harmless when the refreshed session proves it stopped.
+        let after = provider_snapshot(app, store, current)?;
+        if snapshot_confirms_stopped(
+            &connection,
+            &current.current_agent,
+            &after,
+            member_turn,
+            current_instance_execution,
+        )? {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let after = provider_snapshot(app, store, current)?;
+    let after_status = after["status"].as_str().unwrap_or("");
+    if codex::active(after_status) {
+        return Err("已发送取消请求，但执行仍在运行，尚未确认停止。".into());
+    }
+    if !snapshot_confirms_stopped(
+        &connection,
+        &current.current_agent,
+        &after,
+        member_turn,
+        current_instance_execution,
+    )? {
+        return Err("未能确认当前轮次已停止，执行可能仍在后台继续。".into());
     }
     Ok(())
 }
@@ -997,9 +1415,7 @@ fn prepare_input(store: &Store, current: &Task) -> Result<bool, String> {
     };
     let prompt = if source == "user" {
         let named = named_mentions(store, &current.conversation_id, &text)?;
-        let routing = if named.is_empty() {
-            "用户未点名，本消息已同时投递给群内所有成员。只有收到具体任务后才协商各自负责的部分，不预设固定角色，不代替对方发言，避免重复工作或同时修改同一文件。问候、闲聊或尚未给出任务时直接回应，不介绍分工、不调用工具、不回顾旧任务。无论是派发代码修改还是开展多轮方案讨论/交叉复核，需要把子任务交给对方并收回执时，请使用 ```agentcrew-dispatch 代码块。"
-        } else if named.len() == 1 {
+        let routing = if named.len() <= 1 {
             "用户只点名了你，本轮由你统筹处理。普通问候或你能独立完成的问题直接回复用户即可，不要在正文中随便 @ 其他成员（正文中普通 @ 不会唤醒对方）；无论是需要其他成员执行/修改，还是需要进行多轮方案讨论与交叉复核，请在回复末尾使用 ```agentcrew-dispatch 代码块下发精确指令，系统会在对方完成后自动将结果回传给你验收或继续下一轮。"
         } else {
             "用户点名了多位成员，本消息已同时投递给这些成员。只有收到具体任务后才协商分工，避免重复工作或同时修改同一文件；问候、闲聊时直接回应，不介绍分工或调用工具。无论是代码分工还是多轮方案讨论与交叉复核，需要结构化派发与回传时请使用 ```agentcrew-dispatch 代码块。"
@@ -1269,6 +1685,10 @@ fn tick_with_app(
     for agent in member_ids(store, id)? {
         let current = member_task(store, id, &agent)?;
         if let Err(error) = tick_member(app, store, &current, snapshot, send, cancel) {
+            // The user stopped this turn while it was being observed.
+            if user_cancelled(store, &current)? {
+                continue;
+            }
             let latest_member = member_task(store, id, &agent).unwrap_or(current);
             finish_attempt(store, &latest_member, "interrupted_unknown", Some(&error))?;
             let error = match cancel(&latest_member) {
@@ -1276,7 +1696,7 @@ fn tick_with_app(
                 Err(stop_error) => format!("{error}；取消未确认：{stop_error}"),
             };
             task_results::finish(store, &latest_member, "failed")?;
-            member_status(store, &latest_member, "blocked", Some(&error))?;
+            member_blocked_status(store, &latest_member, &error)?;
             store.connect()?.execute("UPDATE group_task_inputs SET status='cancelled' WHERE task_id=?1 AND target_agent=?2 AND status IN ('queued','selected')",params![id,agent]).map_err(|e|e.to_string())?;
             crate::wiki::clear_pending_group_refs(
                 &latest_member.conversation_id,
@@ -1324,7 +1744,13 @@ fn try_retry_startup_timeout(
     if retry_count >= 3 {
         return Ok(false);
     }
-    let _ = cancel(current);
+    // Leaving the input bound to its attempt is required on an unconfirmed cancel so the
+    // tick error path keeps the write lock and never re-queues a possibly running turn.
+    if let Err(error) = cancel(current) {
+        return Err(format!(
+            "启动超时（超过 60 秒未建立会话），取消未确认：{error}"
+        ));
+    }
     finish_attempt(store, current, "failed", Some("启动超时，正在有限自动重试"))?;
     task_results::finish(store, current, "failed")?;
     let delay = [1, 3, 10][retry_count as usize];
@@ -1809,6 +2235,23 @@ pub fn control(
         return Ok(Value::Null);
     }
     let current = latest(store, group)?.ok_or("本群没有协作任务")?;
+    if let Some(target) = action.strip_prefix("cancel_") {
+        // `cancel_<agent>#<message>` names the answer on the card, so a stale card cannot
+        // stop that member's next turn.
+        let (recipient, message) = target.split_once('#').ok_or("缺少要终止的回答标识。")?;
+        if current.id != task_id {
+            return Err("此任务已不是本群最新任务，请刷新后操作。".into());
+        }
+        if !matches!(current.status.as_str(), "running" | "paused") {
+            return Err("任务已结束或不在执行中，当前操作不可用。".into());
+        }
+        store.validate_group_target(group, recipient)?;
+        cancel_member_with(store, &current, recipient, message, &|member| {
+            cancel_member(app, store, member)
+        })?;
+        let _ = finalize_if_quiescent(store, &current.id);
+        return Ok(Value::Null);
+    }
     if action == "resume" || action.starts_with("review_") {
         store.ensure_session_open(group)?;
     }
@@ -1879,6 +2322,96 @@ pub fn control(
     Ok(Value::Null)
 }
 
+fn cancel_member_with(
+    store: &Store,
+    current: &Task,
+    recipient: &str,
+    message: &str,
+    cancel: &impl Fn(&Task) -> Result<(), String>,
+) -> Result<(), String> {
+    let member = member_task(store, &current.id, recipient)?;
+    let connection = store.connect()?;
+    let on_current_turn: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_messages WHERE conversation_id=?1 AND item_id=?4 AND agent=?3
+             AND sequence>(SELECT sequence_start FROM group_task_steps WHERE task_id=?2 AND agent=?3 AND status='running' ORDER BY ordinal DESC LIMIT 1))",
+            params![current.conversation_id, current.id, recipient, message],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !on_current_turn || !matches!(member.status.as_str(), "starting" | "running") {
+        return Err("这条回答已经结束，未终止任何执行。".into());
+    }
+    let input: Option<(i64, String)> = connection
+        .query_row(
+            "SELECT id,status FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND message_id=?3 ORDER BY id DESC LIMIT 1",
+            params![current.id, recipient, member.pending_source_message],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let set_input = |status: &str| -> Result<(), String> {
+        if let Some((id, _)) = &input {
+            connection
+                .execute(
+                    "UPDATE group_task_inputs SET status=?2 WHERE id=?1",
+                    params![id, status],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    // Mark the intent first so a concurrent tick does not report the stop as a failure.
+    // `cancelling` stays pending for the fan-in barrier, so no sibling reports the batch early.
+    set_input("cancelling")?;
+    clear_member_watch(&current.id, recipient);
+    if let Err(error) = cancel(&member) {
+        if let Some((_, status)) = &input {
+            set_input(status)?;
+        }
+        let _ = member_blocked_status(store, &member, &error);
+        return Err(format!("终止 {recipient} 未确认：{error}"));
+    }
+    let mut errors = Vec::new();
+    if let Err(error) = finish_attempt(store, &member, "cancelled", Some("用户终止了这条回答")) {
+        errors.push(format!("记录取消结果失败：{error}"));
+    }
+    if let Err(error) = task_results::finish(store, &member, "cancelled") {
+        errors.push(format!("归档取消结果失败：{error}"));
+    }
+    if let Err(error) = member_status(store, &member, "cancelled", None) {
+        errors.push(format!("记录成员取消失败：{error}"));
+    }
+    // Also for a still-starting turn: the batch receipt must list it as unfinished.
+    set_input("delivered")?;
+    crate::wiki::clear_pending_group_refs(
+        &member.conversation_id,
+        member.pending_source_message.as_deref(),
+        recipient,
+    );
+    if let Err(error) = dispatch::flush_batch_receipt_after_failure(store, &member) {
+        errors.push(format!("汇总同批回执失败：{error}"));
+    }
+    clear_member_watch(&current.id, recipient);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("终止 {recipient} 未完成：{}", errors.join("；")))
+    }
+}
+
+fn user_cancelled(store: &Store, current: &Task) -> Result<bool, String> {
+    store
+        .connect()?
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_task_inputs i LEFT JOIN agent_attempts a ON a.id=i.attempt_id
+             WHERE i.task_id=?1 AND i.target_agent=?2 AND i.message_id=?3 AND (i.status IN ('cancelled','cancelling') OR a.phase='cancelled'))",
+            params![current.id, current.current_agent, current.pending_source_message],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
+}
+
 fn stop_members_with(
     store: &Store,
     id: &str,
@@ -1886,17 +2419,36 @@ fn stop_members_with(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     for agent in member_ids(store, id)? {
-        let member = member_task(store, id, &agent)?;
+        let member = match member_task(store, id, &agent) {
+            Ok(member) => member,
+            Err(error) => {
+                errors.push(format!("{agent}：读取成员失败：{error}"));
+                continue;
+            }
+        };
         clear_member_watch(id, &agent);
         if let Err(error) = cancel(&member) {
-            member_status(store, &member, "blocked", Some(&error))?;
-            errors.push(format!("{agent}：{error}"));
-        } else {
-            finish_attempt(store, &member, "cancelled", None)?;
-            task_results::finish(store, &member, "cancelled")?;
-            if matches!(member.status.as_str(), "starting" | "running") {
-                member_status(store, &member, "cancelled", None)?;
+            if let Err(status_error) = member_blocked_status(store, &member, &error) {
+                errors.push(format!("{agent}：{error}；记录阻塞状态失败：{status_error}"));
+            } else {
+                errors.push(format!("{agent}：{error}"));
             }
+            continue;
+        }
+        let mut member_errors = Vec::new();
+        if let Err(error) = finish_attempt(store, &member, "cancelled", None) {
+            member_errors.push(format!("记录取消结果失败：{error}"));
+        }
+        if let Err(error) = task_results::finish(store, &member, "cancelled") {
+            member_errors.push(format!("归档取消结果失败：{error}"));
+        }
+        if matches!(member.status.as_str(), "starting" | "running") {
+            if let Err(error) = member_status(store, &member, "cancelled", None) {
+                member_errors.push(format!("记录成员取消失败：{error}"));
+            }
+        }
+        if !member_errors.is_empty() {
+            errors.push(format!("{agent}：{}", member_errors.join("；")));
         }
     }
     if errors.is_empty() {

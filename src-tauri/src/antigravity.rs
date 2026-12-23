@@ -5,7 +5,8 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 /// Collects candidate `agy` / `agy.exe` paths in priority order, covering macOS `.app` bundles,
-/// Windows `[LOCALAPPDATA, ProgramFiles, ProgramW6432]`, and Unix GUI fallback bin directories.
+/// Windows `[LOCALAPPDATA, ProgramFiles, ProgramW6432]`, the official installer's `~/.gemini/bin`
+/// directory, and Unix GUI fallback bin directories.
 pub(crate) fn candidate_agy_paths(
     explicit_bin: Option<&Path>,
     path_dirs: &[PathBuf],
@@ -26,6 +27,7 @@ pub(crate) fn candidate_agy_paths(
     }
     if let Some(home) = home_dir {
         for rel in [
+            ".gemini/bin",
             ".gemini/antigravity/bin",
             "Library/Application Support/Antigravity/bin",
             ".local/bin",
@@ -168,14 +170,27 @@ mod tests {
         std::fs::write(&agy, "#!/bin/sh\necho 'Antigravity v1.20.4'\n").unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let list = candidate_agy_paths(None, &[], None, Some(temp.path()), [None; 3], false);
+        let list = candidate_agy_paths(None, &[], Some(temp.path()), Some(temp.path()), [None; 3], false);
         assert!(list.contains(&PathBuf::from("/opt/homebrew/bin/agy")));
         assert!(list.contains(&PathBuf::from("/usr/local/bin/agy")));
+        assert!(list.contains(&temp.path().join(".gemini/bin/agy")));
         let install = find_installation_from_candidates(&list).unwrap();
         assert_eq!(install.version, "1.20.4");
         assert_eq!(install.executable, agy.canonicalize().unwrap());
         assert!(gemini::Installation::find_gemini_cli_in(&[bin_dir], None, None).is_err());
         assert!(providers::resolve("gemini").is_ok() && providers::resolve("antigravity").is_ok());
+
+        // Official installer layout: ~/.gemini/bin/agy is not on the GUI process PATH.
+        let home = tempfile::tempdir().unwrap();
+        let gemini_bin = home.path().join(".gemini/bin");
+        std::fs::create_dir_all(&gemini_bin).unwrap();
+        let installed = gemini_bin.join("agy");
+        std::fs::write(&installed, "#!/bin/sh\necho '1.6.2'\n").unwrap();
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home_list = candidate_agy_paths(None, &[], Some(home.path()), None, [None; 3], false);
+        let found = find_installation_from_candidates(&home_list).unwrap();
+        assert_eq!(found.version, "1.6.2");
+        assert_eq!(found.executable, installed.canonicalize().unwrap());
 
         let (p0, p1, p2) = (Path::new("C:/L"), Path::new("C:/PF"), Path::new("C:/W64"));
         let win = candidate_agy_paths(None, &[], None, None, [Some(p0), Some(p1), Some(p2)], true);

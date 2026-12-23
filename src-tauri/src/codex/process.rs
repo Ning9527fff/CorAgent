@@ -65,6 +65,24 @@ impl ProcessJob {
         }
     }
 
+    pub(super) fn is_empty(&self) -> Result<bool, String> {
+        use windows_sys::Win32::System::JobObjects::*;
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0 as _,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as _,
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("无法确认 Codex 进程组退出：{}", std::io::Error::last_os_error()));
+        }
+        Ok(info.ActiveProcesses == 0)
+    }
+
     pub(crate) fn terminate(&self) -> Result<(), String> {
         if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1) }
             == 0
@@ -96,6 +114,18 @@ impl ProcessJob {
         if unsafe {libc::getpgid(group)}!=group {return Err("运行组件未进入应用管理的进程组。".into());}
         Ok(Self {group,stopped:AtomicBool::new(false)})
     }
+    pub(super) fn is_empty(&self) -> Result<bool, String> {
+        // Signal zero probes the entire group without sending a signal.
+        if unsafe { libc::kill(-self.group, 0) } == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(true);
+        }
+        Err(format!("无法确认 Codex 进程组退出：{error}"))
+    }
+
     pub(crate) fn terminate(&self) -> Result<(),String> {
         if self.stopped.swap(true,Ordering::SeqCst) {return Ok(());}
         let term=unsafe {libc::kill(-self.group,libc::SIGTERM)};

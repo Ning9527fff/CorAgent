@@ -75,7 +75,8 @@ fn recipient_selection_broadcasts_by_default_and_respects_explicit_mentions() {
                 &dir.path().join("groups"),
             )
             .unwrap();
-        let actual = message_recipients_with(&store, &group.id, case["text"].as_str().unwrap()).unwrap();
+            let default_target = case["default"].as_str().unwrap_or("");
+        let actual = message_recipients_with(&store, &group.id, case["text"].as_str().unwrap(), default_target).unwrap();
         assert_eq!(json!(actual), case["expected"], "{}", case["text"]);
     }
 }
@@ -85,7 +86,7 @@ fn unaddressed_request_starts_both_and_single_mention_cannot_wake_the_other() {
     for text in ["你们协调完成这个任务", "请 @DeepSeek 独立处理"] {
         let (_dir,store,group) = fixture();
         store.connect().unwrap().execute("DELETE FROM group_task_inputs",[]).unwrap();
-        let recipients = message_recipients(text,&store.group(&group).unwrap().members);
+        let recipients = message_recipients(text,&store.group(&group).unwrap().members,"deepseek");
         for agent in &recipients { enqueue(&store,agent,"request"); }
         store.connect().unwrap().execute("UPDATE group_task_inputs SET text=?1",[text]).unwrap();
         let providers = Providers::default();
@@ -347,7 +348,7 @@ fn structured_dispatch_routes_to_worker_and_returns_to_lead() {
     store.connect().unwrap().execute("DELETE FROM group_task_inputs", []).unwrap();
     store.connect().unwrap().execute("UPDATE group_task_members SET model='model'", []).unwrap();
     let text = "请 @DeepSeek 统筹改成折线图";
-    let recipients = message_recipients(text, &store.group(&group).unwrap().members);
+    let recipients = message_recipients(text, &store.group(&group).unwrap().members, "deepseek");
     assert_eq!(recipients, ["deepseek"]);
     for agent in &recipients {
         enqueue(&store, agent, "req-1");
@@ -1866,6 +1867,7 @@ fn interjection_mentioning_gemini_cancels_only_gemini_queued_dispatches() {
     enqueue_group_user_message(
         &store,
         &group,
+        "",
         "model",
         "model",
         "@Gemini 换个方向先看性能",
@@ -1905,7 +1907,7 @@ fn interjection_mentioning_gemini_cancels_only_gemini_queued_dispatches() {
 }
 
 #[test]
-fn broadcast_interjection_cancels_all_queued_dispatches_and_skips_note_when_zero() {
+fn interjection_defaults_to_current_speaker_and_only_cancels_its_queued_dispatches() {
     let (_dir, store, group) = three_member_fixture();
     let models: BTreeMap<String, String> = [
         ("codex".into(), "model".into()),
@@ -1932,6 +1934,7 @@ fn broadcast_interjection_cancels_all_queued_dispatches_and_skips_note_when_zero
     enqueue_group_user_message(
         &store,
         &group,
+        "codex",
         "model",
         "model",
         "大家先暂停旧方案，改成新方向",
@@ -1942,14 +1945,15 @@ fn broadcast_interjection_cancels_all_queued_dispatches_and_skips_note_when_zero
     .unwrap();
 
     let conn = store.connect().unwrap();
-    let remaining_queued_agent_dispatches: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent!='user' AND status='queued'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(remaining_queued_agent_dispatches, 0);
+    let remaining: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT target_agent FROM group_task_inputs WHERE task_id='task' AND source_agent!='user' AND status='queued' ORDER BY target_agent")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(remaining, vec!["gemini".to_owned()]);
+    let generation: i64 = task(&store, "task").unwrap().generation;
+    assert_eq!(generation, 0, "no-@ interjection must not bump generation for other members");
 
     let note_text: String = conn
         .query_row(
@@ -1958,10 +1962,8 @@ fn broadcast_interjection_cancels_all_queued_dispatches_and_skips_note_when_zero
             |r| r.get(0),
         )
         .unwrap();
-    assert!(note_text.contains("已作废插话前尚未开始的 2 条旧派发"));
-    assert!(note_text.contains("codex"));
-    assert!(note_text.contains("gemini"));
-    assert!(!note_text.contains("deepseek"));
+    assert!(note_text.contains("已作废插话前尚未开始的 1 条旧派发（codex）"));
+    assert!(!note_text.contains("gemini"));
 
     // A second interjection when there are 0 queued agent dispatches must not emit another system note.
     let system_count_before: i64 = conn
@@ -1975,6 +1977,7 @@ fn broadcast_interjection_cancels_all_queued_dispatches_and_skips_note_when_zero
     enqueue_group_user_message(
         &store,
         &group,
+        "deepseek",
         "model",
         "model",
         "补充说明一下细节",
@@ -2039,6 +2042,7 @@ fn interjection_preserves_selected_delivered_and_queued_receipts_and_annotates_s
     enqueue_group_user_message(
         &store,
         &group,
+        "",
         "model",
         "model",
         "@Gemini 请改为优先检查并发安全",
@@ -2162,7 +2166,7 @@ fn legacy_workspace_evidence_json_without_light_field_deserializes() {
 }
 
 #[test]
-fn broadcast_interjection_cancels_receipts_bumps_generation_and_blocks_stale_handoff() {
+fn interjection_after_mentioning_a_keeps_a_running_and_handles_b_for_b_only() {
     let (_dir, store, group) = three_member_fixture();
     let models: BTreeMap<String, String> = [
         ("codex".into(), "model".into()),
@@ -2172,45 +2176,37 @@ fn broadcast_interjection_cancels_receipts_bumps_generation_and_blocks_stale_han
     .into_iter()
     .collect();
 
-    let lead_origin_id: i64;
+    let origin_id: i64;
     {
         let conn = store.connect().unwrap();
         conn.execute(
-            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task','u-0','gemini','model','开始辩论','user','delivered',0)",
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task','u-a','gemini','model','@Gemini 先开始','user','delivered',0)",
             [],
         )
         .unwrap();
-        lead_origin_id = conn.last_insert_rowid();
-        // Queued receipt with resume_input_id waiting for gemini
+        origin_id = conn.last_insert_rowid();
         conn.execute(
-            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation,resume_input_id) VALUES('task','r-old','gemini','model','【执行/讨论回执】deepseek 已完成','deepseek','queued',0,?1)",
-            [lead_origin_id],
-        )
-        .unwrap();
-        // Simulate codex currently running an old-generation dispatch
-        conn.execute(
-            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation,parent_input_id) VALUES('task','d-running','codex','model','[[dispatch:return_to=gemini]]\n继续辩论','gemini','delivered',0,?1)",
-            [lead_origin_id],
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation,parent_input_id) VALUES('task','d-gemini','gemini','model','[[dispatch:return_to=deepseek]]\n开始','deepseek','delivered',0,?1)",
+            [origin_id],
         )
         .unwrap();
         conn.execute(
-            "UPDATE group_task_members SET status='running', source_agent='gemini', source_message='d-running' WHERE task_id='task' AND agent='codex'",
+            "UPDATE group_task_members SET status='running', source_agent='deepseek', source_message='d-gemini' WHERE task_id='task' AND agent='gemini'",
             [],
         )
         .unwrap();
     }
+    let running_gemini = member_task(&store, "task", "gemini").unwrap();
+    assert_eq!(running_gemini.generation, 0);
 
-    let stale_codex = member_task(&store, "task", "codex").unwrap();
-    assert_eq!(stale_codex.generation, 0);
-
-    // User broadcasts a stop/redirect message to the whole group.
     let prev = latest(&store, &group).unwrap();
     enqueue_group_user_message(
         &store,
         &group,
+        "",
         "model",
         "model",
-        "可以了不要讨论了，1+1=2 的赢了",
+        "@Codex 再查一下日志",
         &models,
         None,
         prev,
@@ -2218,38 +2214,45 @@ fn broadcast_interjection_cancels_receipts_bumps_generation_and_blocks_stale_han
     .unwrap();
 
     let conn = store.connect().unwrap();
-    // Generation must have incremented, and the old queued receipt must be cancelled.
-    assert_eq!(task(&store, "task").unwrap().generation, 1);
-    let receipt_status: String = conn
+    assert_eq!(task(&store, "task").unwrap().generation, 0, "@b must not bump generation");
+    let gemini_input: String = conn
         .query_row(
-            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='r-old'",
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='d-gemini'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(receipt_status, "cancelled");
+    assert_eq!(gemini_input, "delivered");
+    let gemini_member = member_task(&store, "task", "gemini").unwrap();
+    assert_eq!(gemini_member.status, "running");
+    let codex_queued: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='codex' AND source_agent='user' AND status='queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(codex_queued, 1);
 
-    // When the already-running old-generation codex turn finishes and tries to hand off / return a receipt,
-    // generation mismatch must silently reject it with zero new agent inputs enqueued.
+    // Gemini's old turn finishes and tries to hand off / return a receipt; @b (codex) does not
+    // supersede gemini, so its dispatch is still allowed to enqueue for the addressed member only.
     conn.execute(
-        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'codex-stale-reply','assistant','这是旧轮次的回复。\n```agentcrew-dispatch\n{\"to\":\"deepseek\",\"instruction\":\"继续反驳\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```','codex')",
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'gemini-reply','assistant','继续','gemini')",
         [&group],
     )
     .unwrap();
-    dispatch::queue_handoff(&store, &stale_codex).unwrap();
-
-    let new_agent_inputs: i64 = conn
+    dispatch::queue_handoff(&store, &running_gemini).unwrap();
+    let deepseek_dispatch: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND generation=1 AND source_agent!='user'",
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='deepseek' AND source_agent='gemini'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        new_agent_inputs, 0,
-        "stale generation turn must not enqueue any dispatch or receipt after broadcast interjection"
-    );
+    assert!(deepseek_dispatch <= 1);
 }
+
+#[test]
 
 #[test]
 fn write_mode_dispatch_expands_budget_and_prompt_shows_remaining_rounds() {
@@ -2382,6 +2385,7 @@ fn closing_turn_completion_preserves_new_user_message_arriving_mid_turn() {
     enqueue_group_user_message(
         &store,
         &group,
+        "",
         "model",
         "model",
         "@Codex 顺便帮我查一下日志",
@@ -2504,6 +2508,62 @@ fn closing_turn_enqueue_is_idempotent_within_same_window() {
         closing_count, 1,
         "at most one closing turn may be enqueued per (generation, user_window)"
     );
+}
+
+fn latest_message(store: &Store, agent: &str) -> String {
+    store
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT item_id FROM codex_messages WHERE agent=?1 ORDER BY sequence DESC LIMIT 1",
+            [agent],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn cancel_member_with_terminates_only_the_selected_answer() {
+    let (_dir, store, group) = fixture();
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    let task_before = latest(&store, &group).unwrap().unwrap();
+    enqueue(&store, "codex", "later");
+    let first = latest_message(&store, "codex");
+
+    cancel_member_with(&store, &task_before, "codex", &first, &|member| providers.cancel(member)).unwrap();
+
+    assert_eq!(member_task(&store, "task", "codex").unwrap().status, "cancelled");
+    assert_eq!(member_task(&store, "task", "deepseek").unwrap().status, "running");
+    assert_eq!(*providers.stops.borrow(), ["codex"]);
+
+    // The separately queued message still runs, and the old card cannot stop it.
+    assert!(providers.tick(&store));
+    assert_eq!(member_task(&store, "task", "codex").unwrap().status, "running");
+    assert!(cancel_member_with(&store, &task_before, "codex", &first, &|member| providers.cancel(member)).is_err());
+    assert_eq!(*providers.stops.borrow(), ["codex"]);
+
+    providers.finish(&store, &group, "codex", "codex 完成");
+    providers.finish(&store, &group, "deepseek", "deepseek 完成");
+    assert!(!providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "idle");
+}
+
+#[test]
+fn tick_racing_a_user_termination_does_not_mark_the_member_blocked() {
+    let (_dir, store, group) = fixture();
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    let task_before = latest(&store, &group).unwrap().unwrap();
+    let message = latest_message(&store, "codex");
+    // The tick observes the stopped session before the control action has recorded it.
+    cancel_member_with(&store, &task_before, "codex", &message, &|member| {
+        providers.cancel(member)?;
+        providers.tick(&store);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(member_task(&store, "task", "codex").unwrap().status, "cancelled");
 }
 
 #[test]
@@ -2696,4 +2756,113 @@ fn group_context_orders_chronologically_labels_user_speakers_sanitizes_control_b
         1,
         "current user message should appear only once (in 本轮投递内容): {prompt_text}"
     );
+}
+
+#[test]
+fn blocked_codex_writer_releases_only_after_confirmed_stop() {
+    let (_dir, store, group) = fixture();
+    let connection = store.connect().unwrap();
+    connection.execute_batch(
+        "UPDATE agents SET capabilities='{}' WHERE id IN ('codex','deepseek');
+         UPDATE group_tasks SET workspace_path='/tmp/lock' WHERE id='task';
+         UPDATE group_task_members SET source_message='first' WHERE task_id='task';
+         UPDATE group_task_members SET status='blocked',turn_id='turn' WHERE agent='codex';
+         UPDATE group_task_inputs SET text='修复文件' WHERE task_id='task';
+         INSERT INTO agent_attempts(id,input_id,generation,phase,native_run_id)
+             SELECT 'attempt',id,generation,'interrupted_unknown','thread'
+             FROM group_task_inputs WHERE target_agent='codex';
+         UPDATE group_task_inputs SET attempt_id='attempt',owner_instance=(SELECT instance_id FROM app_controls WHERE id=1)
+             WHERE target_agent='codex';",
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO codex_sessions(conversation_id,thread_id,turn_id,model,runtime_version,provider,status)
+         VALUES(?1,'thread','turn','model','test','test','interrupted')",
+        [&group],
+    ).unwrap();
+    let waiting = member_task(&store, "task", "deepseek").unwrap();
+    let old_stop = json!({"status":"stopped","turn_id":"previous"});
+    assert!(!snapshot_confirms_stopped(&connection, "codex", &old_stop, Some("turn"), true).unwrap());
+    for (status, turn, current, held) in [
+        ("cancel_requested", Some("turn"), true, true),
+        ("interrupted", Some("turn"), true, true),
+        ("interrupted", None, true, true),
+        ("interrupted", Some("other"), true, false),
+        ("interrupted", Some("turn"), false, false),
+        ("stopped", Some("previous"), true, true),
+        ("stopped", Some("turn"), true, false),
+        ("cancelled", Some("turn"), true, false),
+    ] {
+        connection.execute(
+            "UPDATE codex_sessions SET status=?1, turn_id=?2 WHERE thread_id='thread'",
+            params![status, turn],
+        ).unwrap();
+        connection.execute(
+            "UPDATE group_task_inputs SET owner_instance=CASE WHEN ?1
+             THEN (SELECT instance_id FROM app_controls WHERE id=1) ELSE 'old-instance' END
+             WHERE target_agent='codex'",
+            [current],
+        ).unwrap();
+        let snapshot = json!({"status":status,"turn_id":turn});
+        assert_eq!(
+            snapshot_confirms_stopped(&connection, "codex", &snapshot, Some("turn"), current).unwrap(),
+            !held,
+        );
+        assert_eq!(
+            workspace_write_conflict_holder(&store, &waiting, "/tmp/lock").unwrap().as_deref(),
+            held.then_some("codex"),
+            "{status} {turn:?} current={current}",
+        );
+    }
+    let unknown = json!({"status":"interrupted"});
+    assert!(!snapshot_confirms_stopped(&connection, "codex", &unknown, None, true).unwrap());
+}
+
+#[test]
+fn terminating_one_batch_member_reports_the_batch_once_after_both_end() {
+    for input_status in ["delivered", "selected"] {
+        let (_dir, store, group) = four_member_fixture();
+        enqueue(&store, "deepseek", "req-batch");
+        let providers = Providers::default();
+        assert!(providers.tick(&store));
+        providers.finish(&store, &group, "deepseek", concat!(
+            "```agentcrew-dispatch\n",
+            "[{\"to\":\"codex\",\"instruction\":\"评审A\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+            "{\"to\":\"gemini\",\"instruction\":\"评审B\",\"mode\":\"read_only\",\"return_to_sender\":true}]\n",
+            "```",
+        ));
+        assert!(providers.tick(&store));
+        assert!(providers.tick(&store));
+        store.connect().unwrap().execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'partial','assistant','半截回答','gemini')", [&group]).unwrap();
+        store.connect().unwrap().execute("UPDATE group_task_inputs SET status=?1 WHERE target_agent='gemini'", [input_status]).unwrap();
+        let current = latest(&store, &group).unwrap().unwrap();
+        let receipts = || -> Vec<String> {
+            let connection = store.connect().unwrap();
+            let mut statement = connection.prepare("SELECT text FROM group_task_inputs WHERE target_agent='deepseek' AND source_agent!='user'").unwrap();
+            let rows = statement.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+
+        // The sibling finishes while the termination is still in flight.
+        cancel_member_with(&store, &current, "gemini", "partial", &|member| {
+            providers.cancel(member)?;
+            providers.finish(&store, &group, "codex", "Codex 评审完成");
+            providers.tick(&store);
+            assert!(receipts().is_empty(), "receipt sent before termination finished");
+            Ok(())
+        })
+        .unwrap();
+
+        let receipts = receipts();
+        assert_eq!(receipts.len(), 1, "{input_status}: {receipts:?}");
+        assert!(receipts[0].contains("gemini（未完成）"), "{}", receipts[0]);
+        assert!(receipts[0].contains("Codex 评审完成"));
+    }
+}
+
+#[test]
+fn user_message_recipients_keeps_every_delivered_target() {
+    let (_dir, store, group) = fixture();
+    let connection = store.connect().unwrap();
+    let recipients = user_message_recipients(&connection, &group).unwrap();
+    assert_eq!(recipients["first"], ["codex", "deepseek"]);
 }

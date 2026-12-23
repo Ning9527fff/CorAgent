@@ -378,11 +378,11 @@ impl Client {
         if let Some((_, current_turn, status)) = current {
             let incoming = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
             if method == "turn/started" {
-                if status != "starting" {
+                if !matches!(status.as_str(), "starting" | "running") || current_turn.is_some() {
                     return Ok(());
                 }
             } else if method != "thread/tokenUsage/updated"
-                && incoming.is_some()
+                && (incoming.is_some() || method == "turn/completed")
                 && incoming != current_turn.as_deref()
             {
                 return Ok(());
@@ -390,7 +390,14 @@ impl Client {
         }
         match method {
             "turn/started" => {
-                connection.execute("UPDATE codex_sessions SET status='running', turn_id=?2, error=NULL WHERE thread_id=?1", params![thread, p["turn"]["id"].as_str()]).map_err(|e| e.to_string())?;
+                let Some(turn) = p["turn"]["id"].as_str().filter(|id| !id.is_empty()) else {
+                    return Ok(());
+                };
+                connection.execute(
+                    "UPDATE codex_sessions SET status='running', turn_id=?2, error=NULL
+                     WHERE thread_id=?1 AND status IN ('starting','running') AND turn_id IS NULL",
+                    params![thread, turn],
+                ).map_err(|e| e.to_string())?;
                 if let Some(cid) = conversation_id.as_deref() {
                     crate::events::emit_conversation_sync(cid);
                 }
@@ -557,20 +564,22 @@ impl Client {
                 }
             }
             "turn/completed" => {
+                let Some(turn) = p["turn"]["id"].as_str().or_else(|| p["turnId"].as_str())
+                    .filter(|id| !id.is_empty()) else {
+                    return Ok(());
+                };
                 let status = match p["turn"]["status"].as_str() {
                     Some("completed") => "completed",
-                    Some("interrupted") => {
-                        if current_status(&connection, thread).as_deref()
-                            == Some("cancel_requested")
-                        {
-                            "stopping"
-                        } else {
-                            "cancelled"
-                        }
-                    }
-                    _ => "failed",
+                    Some("interrupted") => "cancelled",
+                    Some("failed") => "failed",
+                    _ => return Ok(()),
                 };
-                self.update_status(thread, status, p["turn"]["error"]["message"].as_str())?;
+                self.update_turn_status(
+                    thread,
+                    Some(turn),
+                    status,
+                    p["turn"]["error"]["message"].as_str(),
+                )?;
                 let live = self
                     .token_usage
                     .lock()
@@ -641,41 +650,62 @@ impl Client {
     }
 
     pub(super) fn update_status(&self, thread: &str, status: &str, error: Option<&str>) -> Result<(), String> {
-        let mut connection = Store {
-            path: self.database.clone(),
-        }
-        .connect()?;
-        let conversation_id: Option<String> = connection
+        self.update_turn_status(thread, None, status, error)
+    }
+
+    pub(super) fn update_turn_status(
+        &self,
+        thread: &str,
+        turn: Option<&str>,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<(), String> {
+        let store = Store { path: self.database.clone() };
+        let mut connection = store.connect()?;
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let (cid, current_turn, previous): (String, Option<String>, String) = tx
             .query_row(
-                "SELECT conversation_id FROM codex_sessions WHERE thread_id=?1",
+                "SELECT conversation_id,turn_id,status FROM codex_sessions WHERE thread_id=?1",
                 [thread],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .ok();
-        let tx = connection.transaction().map_err(|e| e.to_string())?;
-        let mut transitioned_from_active = false;
-        if matches!(status, "completed" | "cancelled" | "failed" | "interrupted") {
-            let inserted = tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text) SELECT conversation_id,?2,'task_end',?3 FROM codex_sessions WHERE thread_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')", params![thread, uuid::Uuid::new_v4().to_string(), status]).map_err(|e| e.to_string())?;
-            transitioned_from_active = inserted > 0;
+            .map_err(|e| e.to_string())?;
+        if turn.is_some() && turn != current_turn.as_deref() {
+            return Err("Codex 执行轮次已变更。".into());
+        }
+        let confirmed = matches!(status, "completed" | "cancelled" | "failed" | "stopped");
+        let terminal = confirmed || status == "interrupted";
+        if !active(&previous) && !(previous == "interrupted" && confirmed) {
+            return Ok(());
+        }
+        // Keep the existing task activity outcome ("已停止") for forced stops.
+        let outcome = if status == "stopped" { "cancelled" } else { status };
+        if previous == "interrupted" {
+            // EOF can race with process reaping. Correct only this turn's provisional marker.
+            tx.execute(
+                "UPDATE codex_messages SET text=?2 WHERE text='interrupted' AND role='task_end'
+                 AND sequence=(SELECT MAX(sequence) FROM codex_messages
+                     WHERE conversation_id=?1 AND role IN ('task_start','task_end'))",
+                params![cid, outcome],
+            ).map_err(|e| e.to_string())?;
+        } else if terminal {
+            tx.execute(
+                "INSERT INTO codex_messages(conversation_id,item_id,role,text) VALUES(?1,?2,'task_end',?3)",
+                params![cid, uuid::Uuid::new_v4().to_string(), outcome],
+            ).map_err(|e| e.to_string())?;
         }
         tx.execute(
             "UPDATE codex_sessions SET status=?2,error=?3 WHERE thread_id=?1",
             params![thread, status, error],
-        )
-        .map_err(|e| e.to_string())?;
+        ).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        if let Some(cid) = conversation_id.as_deref() {
-            let store = Store {
-                path: self.database.clone(),
-            };
-            if matches!(status, "completed" | "cancelled" | "failed" | "interrupted") {
-                crate::git::finish_turn_snapshot(&store, cid, "codex");
-                if transitioned_from_active {
-                    crate::notifications::notify_turn_finished(&store, cid, cid, "codex", status, error);
-                }
-            }
-            crate::events::emit_conversation_sync(cid);
+        if terminal && active(&previous) {
+            crate::git::finish_turn_snapshot(&store, &cid, "codex");
+            crate::notifications::notify_turn_finished(&store, &cid, &cid, "codex", outcome, error);
         }
+        crate::events::emit_conversation_sync(&cid);
         Ok(())
     }
 
@@ -724,6 +754,28 @@ impl Client {
             }
         }
         self.approvals.lock().unwrap().clear();
+    }
+
+    pub(super) fn stop_and_confirm(&self) -> Result<(), String> {
+        #[cfg(any(windows, unix))]
+        self.job.terminate()?;
+        let mut child = self.child.lock().map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        if child.try_wait().map_err(|e| format!("检查 Codex 进程失败：{e}"))?.is_none() {
+            child.kill().map_err(|e| format!("停止 Codex 进程失败：{e}"))?;
+        }
+        loop {
+            if child.try_wait().map_err(|e| format!("等待 Codex 退出失败：{e}"))?.is_some() {
+                #[cfg(any(windows, unix))]
+                if self.job.is_empty()? {
+                    return Ok(());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("未能确认 Codex 进程组已全部退出。".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub(super) fn stop(&self) -> Result<(), String> {
@@ -799,13 +851,13 @@ pub(super) fn mark_startup_failed(store: &Store, conversation_id: &str, error: &
         if let Ok(tx) = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
             let changed = tx
                 .execute(
-                    "UPDATE codex_sessions SET status='interrupted',error=?2 WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')",
+                    "UPDATE codex_sessions SET status='failed',error=?2 WHERE conversation_id=?1 AND status='starting' AND turn_id IS NULL",
                     params![conversation_id, error],
                 )
                 .unwrap_or(0);
             if changed > 0 {
                 let _ = tx.execute(
-                    "INSERT INTO codex_messages(conversation_id,item_id,role,text) VALUES(?1,?2,'task_end','interrupted')",
+                    "INSERT INTO codex_messages(conversation_id,item_id,role,text) VALUES(?1,?2,'task_end','failed')",
                     params![conversation_id, uuid::Uuid::new_v4().to_string()],
                 );
             }

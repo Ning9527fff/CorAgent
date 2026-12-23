@@ -689,3 +689,127 @@
         println!("group chat passed; private context empty; DeepSeek dispatch rejected");
         runtime.shutdown();
     }
+
+    fn cancelling_fixture() -> (tempfile::TempDir, Store, String, Runtime, Arc<Client>) {
+        let (dir, store, project, client) = fixture();
+        client.receive(json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}})).unwrap();
+        let client = Arc::new(client);
+        let runtime = Runtime::default();
+        *runtime.client.lock().unwrap() = Some(client.clone());
+        (dir, store, project, runtime, client)
+    }
+
+    fn assert_single_end(store: &Store, project: &str, expected: &str) {
+        let ends: (i64, String) = store.connect().unwrap().query_row(
+            "SELECT COUNT(*),MAX(text) FROM codex_messages WHERE conversation_id=?1 AND role='task_end'",
+            [project],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(ends, (1, expected.to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_cancel_keeps_server_and_repeated_cancel_preserves_terminal() {
+        let (_dir, store, project, runtime, client) = cancelling_fixture();
+        assert!(!client.job.is_empty().unwrap());
+        let server = client.clone();
+        let reply = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while server.pending.lock().unwrap().is_empty() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            server.receive(json!({"id":1,"result":{}})).unwrap();
+            server.receive(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted"}}})).unwrap();
+        });
+        runtime.cancel(&store, &project).unwrap();
+        reply.join().unwrap();
+        assert!(runtime.cancel(&store, &project).is_err());
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "cancelled");
+        assert!(client.child.lock().unwrap().try_wait().unwrap().is_none());
+        assert_single_end(&store, &project, "cancelled");
+    }
+
+    #[test]
+    fn timeout_confirms_process_exit_and_records_stop_once() {
+        let (_dir, store, project, runtime, client) = cancelling_fixture();
+        runtime.cancel(&store, &project).unwrap();
+        assert!(client.child.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(client.job.is_empty().unwrap());
+        assert!(runtime.cancel(&store, &project).is_err());
+        client.disconnected("late EOF");
+        let row = session(&store, &project).unwrap().unwrap();
+        assert_eq!(row["status"], "stopped");
+        assert!(row["error"].is_null());
+        assert_single_end(&store, &project, "cancelled");
+    }
+
+    #[test]
+    fn shared_timeout_remains_unconfirmed_until_matching_completion() {
+        let (_dir, store, project, runtime, client) = cancelling_fixture();
+        store.connect().unwrap().execute_batch(
+            "INSERT INTO conversations(id,workspace_path) VALUES('other','other');
+             INSERT INTO codex_sessions(conversation_id,thread_id,model,runtime_version,provider,status)
+             VALUES('other','other-thread','model','test','test','running');",
+        ).unwrap();
+        assert!(Runtime::finish_cancel_timeout(&store, &client, &project, "thread", "turn").is_err());
+        assert!(runtime.cancel(&store, &project).is_err());
+        assert!(client.healthy.load(Ordering::SeqCst));
+        assert_eq!(session(&store, "other").unwrap().unwrap()["status"], "running");
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "interrupted");
+        assert_single_end(&store, &project, "interrupted");
+        assert!(Runtime::other_session_may_be_running(&store, &client, "other").unwrap());
+        client.receive(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"status":"completed"}}})).unwrap();
+        assert!(client.update_turn_status("thread", Some("old"), "stopped", None).is_err());
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "interrupted");
+        client.receive(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}})).unwrap();
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "completed");
+        assert_single_end(&store, &project, "completed");
+    }
+
+    #[test]
+    fn eof_before_exit_confirmation_upgrades_only_the_matching_turn() {
+        let (_dir, store, project, _runtime, client) = cancelling_fixture();
+        client.disconnected("EOF");
+        assert_single_end(&store, &project, "interrupted");
+        Runtime::finish_cancel_timeout(&store, &client, &project, "thread", "turn").unwrap();
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "stopped");
+        assert_single_end(&store, &project, "cancelled");
+    }
+
+    #[test]
+    fn submitted_start_without_turn_id_cannot_be_cancelled_as_queued() {
+        let (_dir, store, project, client) = fixture();
+        store.connect().unwrap().execute(
+            "UPDATE codex_sessions SET status='running' WHERE thread_id='thread'", [],
+        ).unwrap();
+        assert!(Runtime::default().cancel(&store, &project).is_err());
+        client.update_status("thread", "interrupted", Some("timeout")).unwrap();
+        mark_startup_failed(&store, &project, "startup failed");
+        client.receive(json!({"method":"turn/completed","params":{
+            "threadId":"thread","turn":{"status":"completed"}
+        }})).unwrap();
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "interrupted");
+        assert_single_end(&store, &project, "interrupted");
+    }
+
+    #[test]
+    fn stale_stop_after_disconnect_preserves_new_turn_and_other_thread() {
+        let (_dir, store, project, _runtime, client) = cancelling_fixture();
+        client.disconnected("EOF");
+        store.connect().unwrap().execute_batch(
+            "UPDATE codex_sessions SET status='running',turn_id='next' WHERE thread_id='thread';
+             INSERT INTO conversations(id,workspace_path) VALUES('other','other');
+             INSERT INTO codex_sessions(conversation_id,thread_id,turn_id,model,runtime_version,provider,status)
+             VALUES('other','other-thread','turn','model','test','test','running');",
+        ).unwrap();
+        assert!(Runtime::finish_cancel_timeout(&store, &client, &project, "thread", "turn").is_err());
+        assert!(client.update_turn_status("thread", Some("turn"), "stopped", None).is_err());
+        client.receive(json!({"method":"turn/completed","params":{
+            "threadId":"thread","turn":{"id":"turn","status":"completed"}
+        }})).unwrap();
+        assert_eq!(session(&store, &project).unwrap().unwrap()["status"], "running");
+        assert_eq!(session(&store, "other").unwrap().unwrap()["status"], "running");
+        assert_single_end(&store, &project, "interrupted");
+    }

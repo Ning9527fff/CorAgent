@@ -636,7 +636,7 @@ fn row_is_pending(
     status: &str,
     phase: Option<&str>,
 ) -> Result<bool, String> {
-    if matches!(status, "queued" | "selected") {
+    if matches!(status, "queued" | "selected" | "cancelling") {
         return Ok(true);
     }
     if status != "delivered" {
@@ -977,13 +977,19 @@ fn queue_return_receipt_if_ready(
         }
         let sibling_source_msg =
             effective_sibling_source_message(connection, &current.id, sibling, batch_msg_id)?;
-        if let Some((msg_id, text, tools)) = sibling_reply_and_tools(
-            connection,
-            &current.id,
-            &current.conversation_id,
-            &sibling_source_msg,
-            &sibling.target_agent,
-        )? {
+        // A terminated sibling may have streamed partial text; it did not complete.
+        let reply = if sibling.phase.as_deref() == Some("cancelled") {
+            None
+        } else {
+            sibling_reply_and_tools(
+                connection,
+                &current.id,
+                &current.conversation_id,
+                &sibling_source_msg,
+                &sibling.target_agent,
+            )?
+        };
+        if let Some((msg_id, text, tools)) = reply {
             succeeded.push(sibling.target_agent.as_str());
             sections.push(format!(
                 "### {}（已完成，消息 {}）\n回复：\n{}\n\n实际工具记录：\n{}",
@@ -1096,21 +1102,24 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
         // transition the task to "completed" once no pending inputs or active members remain.
         return Ok(());
     }
-    let newer_user_messages: Vec<String> = {
+    let newer_user_messages: Vec<(String, String)> = {
         let mut stmt = connection
-            .prepare("SELECT text FROM codex_messages WHERE conversation_id=?1 AND role='user' AND sequence>?2 ORDER BY sequence ASC")
+            .prepare("SELECT item_id, COALESCE(agent,'') FROM codex_messages WHERE conversation_id=?1 AND role='user' AND sequence>?2 ORDER BY sequence ASC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![current.conversation_id, current.sequence_start], |r| {
-                r.get(0)
+                Ok((r.get(0)?, r.get(1)?))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
     };
     let mut superseded_for_current = false;
-    for msg in &newer_user_messages {
-        let recipients = message_recipients_with(store, &current.conversation_id, msg)?;
+    for (message_id, agent) in &newer_user_messages {
+        let mut recipients = stored_message_targets(&connection, &current.id, message_id)?;
+        if recipients.is_empty() && !agent.is_empty() {
+            recipients.push(agent.clone());
+        }
         if recipients
             .iter()
             .any(|recipient| recipient == &current.current_agent)

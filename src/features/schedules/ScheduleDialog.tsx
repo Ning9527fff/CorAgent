@@ -213,8 +213,8 @@ export default function ScheduleDialog({
     const base: SelectOption[] = [
       {
         value: "all",
-        label: "全体成员协同分工",
-        subtitle: "自动广播协商并并行协作",
+        label: "默认成员",
+        subtitle: "沿用最近的对话对象；内容中 @ 可点名",
         leading: <Icon name="group" size={15} />,
       },
     ];

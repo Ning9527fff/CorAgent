@@ -384,6 +384,15 @@ impl Runtime {
                         }
                     }
                 }
+                // Once submitted, a missing turn ID no longer proves cancellation is safe.
+                let claimed = store.connect()?.execute(
+                    "UPDATE codex_sessions SET status='running'
+                     WHERE conversation_id=?1 AND thread_id=?2 AND status='starting' AND turn_id IS NULL",
+                    params![conversation_owned, thread],
+                ).map_err(|e| e.to_string())?;
+                if claimed != 1 {
+                    return Err("Codex 启动状态已变更。".into());
+                }
                 if let Err(error) = client.request("turn/start", json!({"threadId":thread,"model":model_owned,"effort":effort,"serviceTierForTurn":tier,"input":turn_input})) {
                     let _ = client.update_status(&thread, "interrupted", Some(&error));
                     return Err(error);
@@ -445,64 +454,116 @@ impl Runtime {
             let tx = connection.transaction().map_err(|e| e.to_string())?;
             let changed = tx
                 .execute(
-                    "UPDATE codex_sessions SET status='cancelled', error=NULL WHERE conversation_id=?1 AND status='starting'",
+                    "UPDATE codex_sessions SET status='cancelled', error=NULL WHERE conversation_id=?1 AND status='starting' AND turn_id IS NULL",
                     [conversation_id],
                 )
                 .map_err(|e| e.to_string())?;
-            if changed > 0 {
-                tx.execute(
-                    "INSERT INTO codex_messages(conversation_id,item_id,role,text) VALUES(?1,?2,'task_end','cancelled')",
-                    params![conversation_id, uuid::Uuid::new_v4().to_string()],
-                )
-                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("Codex 启动状态已变更。".into());
             }
+            tx.execute(
+                "INSERT INTO codex_messages(conversation_id,item_id,role,text) VALUES(?1,?2,'task_end','cancelled')",
+                params![conversation_id, uuid::Uuid::new_v4().to_string()],
+            ).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             crate::events::emit_conversation_sync(conversation_id);
             return Ok(json!({"cancelled": true}));
         }
         let thread = s["thread_id"].as_str().ok_or("会话 ID 无效")?;
         let turn = s["turn_id"].as_str().ok_or("任务尚未开始，请稍后取消")?;
-        let client = self.client(store)?;
-        // The completion notification, not this request's response, confirms cancellation.
-        store.connect()?.execute("UPDATE codex_sessions SET status='cancel_requested' WHERE conversation_id=?1 AND status IN ('running','waiting_approval')", [conversation_id]).map_err(|e| e.to_string())?;
+        // Never start a replacement server to prove that an earlier server stopped.
+        let client = self
+            .client
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .ok_or("无法确认 Codex 原后台进程。")?;
+        if !client.loaded.lock().map_err(|e| e.to_string())?.contains(thread) {
+            return Err("无法确认 Codex 后台进程所属会话。".into());
+        }
+        store.connect()?.execute(
+            "UPDATE codex_sessions SET status='cancel_requested'
+             WHERE conversation_id=?1 AND thread_id=?2 AND turn_id=?3 AND status IN ('running','waiting_approval')",
+            params![conversation_id, thread, turn],
+        ).map_err(|e| e.to_string())?;
         crate::events::emit_conversation_sync(conversation_id);
-        let result = client.request("turn/interrupt", json!({"threadId":thread,"turnId":turn}));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while result.is_ok() && std::time::Instant::now() < deadline {
-            if session(store, conversation_id)?.is_some_and(|s| s["status"] == "stopping") {
+        let timeout = Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + timeout;
+        let result = client.request_with_timeout(
+            "turn/interrupt",
+            json!({"threadId":thread,"turnId":turn}),
+            timeout,
+        );
+        loop {
+            let current = session(store, conversation_id)?.ok_or("会话已移除。")?;
+            if current["thread_id"] != thread || current["turn_id"] != turn {
+                return Err("Codex 执行轮次已变更。".into());
+            }
+            match current["status"].as_str() {
+                Some("completed" | "failed") => return Ok(json!({"cancelled": false})),
+                Some("cancelled" | "stopped") => return Ok(json!({"cancelled": true})),
+                _ => {}
+            }
+            if result.is_err() || std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let confirmed = session(store, conversation_id)?.is_some_and(|s| s["status"] == "stopping");
-        if confirmed {
-            client.update_status(thread, "cancelled", None)?;
-            return result;
+        Self::finish_cancel_timeout(store, &client, conversation_id, thread, turn)
+    }
+
+    fn other_session_may_be_running(
+        store: &Store,
+        client: &Client,
+        conversation_id: &str,
+    ) -> Result<bool, String> {
+        // A previous interrupt on this server may still be awaiting its real terminal event.
+        let loaded = client.loaded.lock().map_err(|e| e.to_string())?.clone();
+        let connection = store.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT thread_id,status FROM codex_sessions WHERE conversation_id<>?1
+             AND status IN ('starting','running','waiting_approval','cancel_requested','stopping','interrupted')",
+        ).map_err(|e| e.to_string())?;
+        let mut rows = statement.query([conversation_id]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let other_thread: String = row.get(0).map_err(|e| e.to_string())?;
+            let status: String = row.get(1).map_err(|e| e.to_string())?;
+            if status != "interrupted" || loaded.contains(&other_thread) {
+                return Ok(true);
+            }
         }
-        let other_active: bool = store
-            .connect()?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id<>?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",
-                [conversation_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if other_active {
-            client.update_status(
-                thread,
-                "interrupted",
-                Some("已发送取消请求，但未在 5 秒内收到终态；其他运行中的会话未受影响，请核对已产生的文件。"),
-            )?;
-        } else {
-            client.stop()?;
-            client.disconnected("Codex 后台已停止。");
-            client.update_status(
-                thread,
-                "interrupted",
-                Some("后台已停止，但未收到取消终态；请核对已产生的文件。"),
-            )?;
+        Ok(false)
+    }
+
+    fn finish_cancel_timeout(
+        store: &Store,
+        client: &Client,
+        conversation_id: &str,
+        thread: &str,
+        turn: &str,
+    ) -> Reply {
+        let target = session(store, conversation_id)?.ok_or("会话已移除。")?;
+        if target["thread_id"] != thread || target["turn_id"] != turn || turn.is_empty() {
+            return Err("Codex 执行轮次已变更。".into());
         }
-        result
+        match target["status"].as_str() {
+            Some("completed" | "failed") => return Ok(json!({"cancelled": false})),
+            Some("cancelled" | "stopped") => return Ok(json!({"cancelled": true})),
+            _ => {}
+        }
+        if Self::other_session_may_be_running(store, client, conversation_id)? {
+            let error = "取消未确认，其他运行中的会话未受影响，请核对已产生的文件。";
+            client.update_turn_status(thread, Some(turn), "interrupted", Some(error))?;
+            return Err(error.into());
+        }
+        if let Err(error) = client.stop_and_confirm() {
+            client.update_turn_status(thread, Some(turn), "interrupted", Some(&error))?;
+            return Err(error);
+        }
+        let recorded = client.update_turn_status(thread, Some(turn), "stopped", None);
+        client.disconnected("Codex 后台已停止。");
+        recorded?;
+        Ok(json!({"cancelled": true}))
     }
 
     pub fn approve(&self, store: &Store, conversation_id: &str, id: &str, allow: bool) -> Reply {
@@ -577,6 +638,13 @@ impl Runtime {
         let connection = store.connect()?;
         let mut statement = connection.prepare("SELECT item_id,role,text,created_at,agent FROM codex_messages WHERE conversation_id=?1 ORDER BY sequence").map_err(|e| e.to_string())?;
         let messages = statement.query_map([conversation_id], |row| Ok(json!({"id":row.get::<_,String>(0)?,"role":row.get::<_,String>(1)?,"text":row.get::<_,String>(2)?,"created_at":row.get::<_,Option<String>>(3)?,"agent":row.get::<_,String>(4)?}))).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+        let mut messages: Vec<Value> = messages;
+        let recipients = crate::collaboration::user_message_recipients(&connection, conversation_id)?;
+        for message in &mut messages {
+            if let Some(targets) = message["id"].as_str().and_then(|id| recipients.get(id)) {
+                message["recipients"] = json!(targets);
+            }
+        }
         let s = session(store, conversation_id)?;
         let mut approvals = Vec::new();
         if let Some(client) = self.client.lock().unwrap().as_ref() {
@@ -809,16 +877,6 @@ fn generated_image_message(store: &Store, item: &Value) -> String {
         };
     }
     "图片生成工具未返回可显示的图片数据。".into()
-}
-
-fn current_status(connection: &rusqlite::Connection, thread: &str) -> Option<String> {
-    connection
-        .query_row(
-            "SELECT status FROM codex_sessions WHERE thread_id=?1",
-            [thread],
-            |row| row.get(0),
-        )
-        .ok()
 }
 
 pub fn recover(store: &Store) -> Result<(), String> {

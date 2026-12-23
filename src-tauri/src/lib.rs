@@ -1,54 +1,104 @@
+#[cfg(feature = "desktop")]
 mod agent_commands;
+#[cfg(feature = "desktop")]
 mod agents;
+#[cfg(feature = "desktop")]
 mod antigravity;
+#[cfg(feature = "desktop")]
 mod api_agent;
+#[cfg(feature = "desktop")]
 mod attachments;
+#[cfg(feature = "desktop")]
 mod chat_queue;
+#[cfg(feature = "desktop")]
 mod claude;
+#[cfg(feature = "desktop")]
 mod codex;
+#[cfg(feature = "desktop")]
 mod codex_sidebar;
+#[cfg(feature = "desktop")]
 mod collaboration;
+#[cfg(feature = "desktop")]
 mod commands;
+#[cfg(feature = "desktop")]
 mod context_governance;
+#[cfg(feature = "desktop")]
 mod deepseek;
+#[cfg(feature = "desktop")]
 mod delegation;
+#[cfg(feature = "desktop")]
 mod dev_workflow;
+#[cfg(feature = "desktop")]
 mod events;
+#[cfg(feature = "desktop")]
 mod gemini;
+#[cfg(feature = "desktop")]
 mod git;
+#[cfg(feature = "desktop")]
 mod group_context;
+#[cfg(feature = "desktop")]
 mod group_sessions;
+#[cfg(feature = "desktop")]
 mod groups;
+#[cfg(feature = "desktop")]
 mod images;
+#[cfg(feature = "desktop")]
 mod lifecycle;
+#[cfg(feature = "desktop")]
 mod local_files;
+#[cfg(feature = "desktop")]
 mod model_defaults;
+#[cfg(feature = "desktop")]
 mod notification_activation;
+#[cfg(feature = "desktop")]
 mod notifications;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod notifications_macos;
+#[cfg(feature = "desktop")]
 mod pairing;
+#[cfg(feature = "desktop")]
 mod private_sessions;
+#[cfg(feature = "desktop")]
 mod process;
+#[cfg(feature = "desktop")]
 mod project_sessions;
+#[cfg(feature = "desktop")]
 mod providers;
+#[cfg(feature = "desktop")]
 mod reasoning;
+#[cfg(feature = "desktop")]
 pub mod relay_client;
 pub mod relay_protocol;
 pub mod relay_server;
+#[cfg(feature = "desktop")]
 mod schedules;
+#[cfg(feature = "desktop")]
 mod skills;
+#[cfg(feature = "desktop")]
 mod speed;
+#[cfg(feature = "desktop")]
 mod storage;
+#[cfg(feature = "desktop")]
 mod task_results;
+#[cfg(feature = "desktop")]
 pub mod trae;
+#[cfg(not(feature = "desktop"))]
+pub mod trae {
+    #[path = "mcp_stdio.rs"]
+    mod mcp_stdio;
+    pub use mcp_stdio::*;
+}
+#[cfg(feature = "desktop")]
 mod usage;
+#[cfg(feature = "desktop")]
 mod wiki;
 
+#[cfg(feature = "desktop")]
 use tauri::Manager;
 
 /// Handles headless CLI submodes (such as `--trae-mcp-stdio`) before Tauri initializes
 /// single-instance locks or GUI windows. Returns `true` when handled in CLI mode.
+#[cfg(feature = "desktop")]
 pub fn try_run_cli_from_env() -> bool {
     if !std::env::args_os().skip(1).any(|a| a == "--trae-mcp-stdio") {
         return false;
@@ -76,6 +126,7 @@ pub fn try_run_cli_from_env() -> bool {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn run() {
     tauri::Builder::default()
         .manage(notification_activation::PendingActivation::default())

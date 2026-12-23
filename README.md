@@ -8,10 +8,10 @@
 
 把本机安装的 **Codex、Claude Code、Gemini、DeepSeek** 以及自定义 **OpenAI 兼容 API 成员**汇聚到同一个桌面界面中，在一个工作台内完成独立私聊、多 Agent 群聊并行分工、实时工作日志追踪、Git Diff 审阅、本地知识库检索与 Token 配额监控。
 
-[![Latest Release](https://img.shields.io/github/v/release/Sun-0102/AgentCrew?style=flat-square&color=4f46e5)](https://github.com/Sun-0102/AgentCrew/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-1e293b?style=flat-square)](https://github.com/Sun-0102/AgentCrew/releases)
+[![Latest Release](https://img.shields.io/github/v/release/Ning9527fff/AgentCrew?style=flat-square&color=4f46e5)](https://github.com/Ning9527fff/AgentCrew/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-1e293b?style=flat-square)](https://github.com/Ning9527fff/AgentCrew/releases)
 [![Stack](https://img.shields.io/badge/built%20with-Tauri%202%20%C2%B7%20Rust%20%C2%B7%20React-0f172a?style=flat-square)](#本地开发与构建)
-[![License](https://img.shields.io/github/license/Sun-0102/AgentCrew?style=flat-square&color=10b981)](LICENSE)
+[![License](https://img.shields.io/github/license/Ning9527fff/AgentCrew?style=flat-square&color=10b981)](LICENSE)
 
 [下载安装](#下载安装与快速上手) · [Agent 接入教程](#agent-安装登录与接入教程) · [界面与特性](#核心特性与界面一览) · [演示视频](#演示视频) · [支持的 Agent](#支持的-agent-与扩展性) · [本地开发](#本地开发与构建) · [文档导航](#文档导航)
 
@@ -104,7 +104,8 @@ AgentCrew 采用开放的 `ProviderAdapter` 适配器架构，不绑定单一厂
 | --- | --- | --- | --- |
 | **Codex** | `Codex App Server`（自动发现客户端内置组件或 `PATH` 中的 `codex` CLI） | 本机执行 `codex login` 或复用 Codex 桌面端登录态 | 流式回复、工具调用、会话恢复、交互审批/提问卡片、运行中纠偏、思考深度/速度档位、原生上下文压缩 |
 | **Claude Code** | 本机 `claude` CLI（`stream-json` 协议） | 本机完成 Claude Code 登录配置 | 流式回复、工具调用、会话恢复、进程取消 |
-| **Gemini** | `Gemini CLI` 或 `Antigravity (agy)` 的 **ACP v1** 协议 | 本机完成 Gemini CLI / `agy` 登录配置 | 流式回复、工具事件、模型目录、会话恢复、交互审批 |
+| **Gemini** | `Gemini CLI` 的 **ACP v1** 协议 | 本机完成 Gemini CLI 登录配置 | 流式回复、工具事件、模型目录、会话恢复、交互审批 |
+| **Antigravity** | `Antigravity CLI (agy)` 的 **ACP v1** 协议 | 本机完成 `agy` 登录配置 | 流式回复、工具事件、模型目录、会话恢复、交互审批 |
 | **DeepSeek** | `DeepSeek Harness SDK` | 在 DeepSeek Harness 中配置 API 凭证或环境变量 | 流式回复、默认工具集、私聊/群聊会话恢复、进程组取消 |
 | **自定义 API 成员** | OpenAI 兼容 Chat Completions API（任意中转或自建端点） | 在「接入」填写 Base URL 与 API Key，测试连通性后拉取并选择模型 | 流式回复、独立私聊/群聊协作、停用或移除后保留历史只读记录 |
 
@@ -114,14 +115,42 @@ AgentCrew 采用开放的 `ProviderAdapter` 适配器架构，不绑定单一厂
 
 ## 下载安装与快速上手
 
-### 直接下载安装包（推荐）
+### 下载与安装
 
-前往 [GitHub Releases](https://github.com/Sun-0102/AgentCrew/releases/latest) 下载对应平台安装包：
+#### 方式一：macOS 一键终端安装（推荐）
 
-- **macOS**：Apple Silicon（`arm64`）与 Intel（`x64`）`.dmg` 安装包
+自动识别 Apple Silicon（`arm64`）/ Intel（`x86_64`）、校验 `SHA256SUMS.txt` 完整性、清除隔离标记并完成本地签名校验，免除未公证构建包在 macOS Gatekeeper 下的“已损坏，无法打开”弹窗拦截：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ning9527fff/AgentCrew/main/scripts/install-macos.sh | bash
+```
+
+> 可选参数：支持通过 `curl -fsSL ... | bash -s -- --user --no-open` 安装到 `~/Applications` 或指定 `--version <版本号>`（完整参数见 [`scripts/install-macos.sh --help`](scripts/install-macos.sh)）。
+
+#### 方式二：macOS Homebrew 安装
+
+通过本仓库直接作为 Homebrew Tap 安装（兼容 Homebrew 7 Tap Trust，[`Casks/agentcrew.rb`](Casks/agentcrew.rb) 内置 `postflight` 自动清除隔离属性，无需 `--no-quarantine`）：
+
+```bash
+brew tap Ning9527fff/agentcrew https://github.com/Ning9527fff/AgentCrew.git
+brew trust --cask Ning9527fff/agentcrew/agentcrew 2>/dev/null || true
+brew install --cask Ning9527fff/agentcrew/agentcrew
+```
+
+> 说明：每次 GitHub Release 发布时，CI 也会自动产出填入当次版本精确双架构 SHA-256 的 `agentcrew.rb` Release 资产，便于独立 `homebrew-tap` 仓库直接复用。
+
+#### 方式三：手动下载安装包（macOS `.dmg` / Windows `.exe`）
+
+前往 [GitHub Releases](https://github.com/Ning9527fff/AgentCrew/releases/latest) 下载对应平台安装包：
+
+- **macOS**：Apple Silicon（`aarch64`）与 Intel（`x64`）`.dmg` 安装包
 - **Windows**：`x64` NSIS `.exe` 安装包
 
-> 说明：当前安装包尚未配置商业代码签名；macOS 首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」中允许打开，或执行 `xattr -cr /Applications/AgentCrew.app`。
+> 说明：当前安装包尚未绑定商业 Apple Developer ID 公证；macOS 手动拖入 `/Applications` 后首次打开若遇系统拦截，在终端执行以下一行命令即可解锁并启动：
+>
+> ```bash
+> xattr -cr /Applications/AgentCrew.app && open /Applications/AgentCrew.app
+> ```
 
 ### 三步开始协作
 
@@ -141,7 +170,8 @@ AgentCrew 采用开放的 `ProviderAdapter` 适配器架构，不绑定单一厂
 | --- | --- | --- |
 | [**Codex**](#1-接入-codex) | Codex CLI，或桌面应用内附带的 Codex 运行组件 | **有条件地够。** 内置组件必须能被 AgentCrew 找到，且能启动 App Server。 |
 | [**Claude Code**](#2-接入-claude-code) | Claude Code CLI，即 `claude` 命令 | **不够。** 当前扫描不查找 Claude 桌面端内置组件，请另行安装 CLI。 |
-| [**Gemini**](#3-接入-gemini) | Gemini CLI 和 Node.js，或支持 ACP 的 Antigravity CLI（`agy`） | **不能仅凭桌面端判断。** 必须能找到对应命令行组件。 |
+| [**Gemini**](#3-接入-gemini) | Gemini CLI 和 Node.js | **不能仅凭桌面端判断。** 必须能找到对应命令行组件。 |
+| [**Antigravity**](#3-接入-gemini) | 支持 ACP 的 Antigravity CLI（`agy`），桌面端 2.43+ 与官方 CLI 1.6+ 已适配 | **不能仅凭桌面端判断。** 需能通过 `PATH`、`~/.gemini/bin` 或应用包内路径找到 `agy`（官方 CLI 默认安装到 `~/.gemini/bin/agy`）。 |
 | [**DeepSeek**](#4-接入-deepseek-harness) | DeepSeek Harness 桌面端及其内置运行资源 | **需要 Harness 桌面端。** 普通聊天网页、API 账号或其他同名客户端不能替代。 |
 | [**自定义 API 成员**](#5-添加自定义-api-成员) | 可访问的 API 地址、凭证和模型 | 不需要本机 Agent 组件，按后文手动添加。 |
 
@@ -233,13 +263,14 @@ AgentCrew 通过本机 `claude` CLI 执行任务。扫描阶段主要检查程�
 
 请使用持久安装的 CLI。仅通过一次性 `npx` 运行，不保证 AgentCrew 能找到包目录。扫描时需要找到 `@google/gemini-cli` 包和 Node.js，且组件能够完成 ACP 协议初始化。
 
-**方式 B：已经安装 Antigravity CLI（`agy`）**
+**方式 B：使用 Antigravity（独立成员）**
+
+Antigravity 与 Gemini 是两个独立成员，共用 ACP 实现，互不替代。若同时安装了 Gemini CLI 与 `agy`，两者会分别被识别。
 
 1. 在终端运行 `agy --version`，确认命令可用。
 2. 按该组件的原厂指引完成登录，确认安装支持 `agy acp`。
-3. 回到 AgentCrew 重新扫描，并发送测试消息。
-
-当前 Gemini 适配器会优先选择检测到的 `agy`，然后才查找 Gemini CLI。两者同时安装时，请注意实际使用的组件；只安装 Antigravity 图形界面并不保证 `agy` 可用。
+3. 回到 AgentCrew 重新扫描。自动发现会检查 `AI_GENT_ANTIGRAVITY_BIN`、`PATH`、`~/.gemini/bin`、`~/.gemini/antigravity/bin`、`~/Library/Application Support/Antigravity/bin`、`~/.local/bin`、`/Applications/Antigravity.app/Contents/Resources/app/bin`、`~/Applications/Antigravity.app/Contents/Resources/app/bin` 以及 Homebrew 目录；无需手动把 `~/.gemini/bin` 加入 `PATH`。
+4. 选择 Antigravity 并发送测试消息。只安装 Antigravity 图形界面并不保证 `agy` 可用，官方 CLI 默认安装到 `~/.gemini/bin/agy`。
 
 ### 4. 接入 DeepSeek Harness
 
@@ -292,7 +323,8 @@ AgentCrew 使用 Harness 桌面端中的运行组件和内置模型目录。应�
 | 终端可运行，但 AgentCrew 未发现 | 完全退出 AgentCrew 后重新打开。桌面应用的环境变量可能与终端不同；确认组件位于支持的目录，或其目录已加入 AgentCrew 进程可见的 `PATH`。 |
 | Codex 桌面端可用，但扫描失败 | 内置组件可能不在支持的路径中，或无法启动 App Server；按上文安装独立 Codex CLI 后重试。 |
 | Claude 桌面端可用，但未发现 Claude Code | 安装独立 Claude Code CLI，确认 `claude --version` 成功。 |
-| Gemini 提示缺少 Node.js、版本不一致或初始化失败 | 检查 Node.js 与 Gemini CLI 安装，先确保 `gemini --version` 和 `gemini` 正常；若存在 `agy`，检查是否优先选中了它。 |
+| Gemini 提示缺少 Node.js、版本不一致或初始化失败 | 检查 Node.js 与 Gemini CLI 安装，先确保 `gemini --version` 和 `gemini` 正常。 |
+| Antigravity 未发现，但 `agy --version` 可用 | 确认安装位置是否在支持的目录内（官方 CLI 默认为 `~/.gemini/bin/agy`）；完全退出 AgentCrew 后重新打开再扫描。若装在自定义目录，可设置 `AI_GENT_ANTIGRAVITY_BIN` 指向可执行文件。 |
 | DeepSeek 提示缺少资源或布局不支持 | 检查是否为完整 Harness 桌面安装。不要只移动其中的可执行文件。 |
 | 提示需要登录 | 在对应原厂组件中完成认证，再重新扫描。 |
 | 已连接，但发送时认证失败或额度不足 | 先在原厂组件中检查账号、凭证、模型权限和额度；扫描成功不代表这些检查已通过。 |

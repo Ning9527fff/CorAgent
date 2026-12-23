@@ -20,7 +20,7 @@ import ProjectAgentPicker from "./ProjectAgentPicker";
 import ModelConfigPopover from "./ModelConfigPopover";
 import ContextMeter from "./ContextMeter";
 import DelegatedTaskCard from "./DelegatedTaskCard";
-import { activeMention, insertMention, mentionSegments, messageRecipients } from "./mentions";
+import { activeMention, insertMention, mentionSegments, messageRecipients, quotedRecipients } from "./mentions";
 import { formatReplyPreview } from "./replyPreview";
 import GroupMemberStatus from "./GroupMemberStatus";
 import GroupMembers from "./GroupMembers";
@@ -78,7 +78,7 @@ interface Props {
   onCreateDraftSession?: (seedTitle: string) => Promise<{ scope: Scope; session: GroupSession | PrivateSession | ProjectSession } | null>;
   onCommitDraftSession?: (session: GroupSession | PrivateSession | ProjectSession) => void;
 }
-interface Reply { author: string; text: string }
+interface Reply { author: string; text: string; agents?: string[] }
 
 function MessageCopyButton({ text, onNotify }: { text: string; onNotify: (message: string) => void }) {
   const { copied, copy } = useCopyToClipboard({
@@ -638,7 +638,8 @@ export default function ChatStage(p: Props) {
     setEditingQueueId(null);
     setText("");
   }
-  const recipients = group ? messageRecipients(text, members) : [agent];
+  const replyAgents = reply?.agents?.filter(id => members.includes(id)) ?? [];
+  const recipients = group ? messageRecipients(text, members, replyAgents.length ? replyAgents : agent) : [agent];
   const { segments: mentionParts, matched: matchedMentions } = mentionSegments(text, members);
   const knownSkillNames = useMemo(() => new Set(skills.map(skill => skill.name)), [skills]);
   const skillSpans = useMemo(() => {
@@ -1099,7 +1100,7 @@ export default function ChatStage(p: Props) {
     const baselineCount = userMessageCount;
     setText(""); setFiles([]); setReply(null); setSkillQuery(null); setMentions(false);
     if (showOptimistic) {
-      setOptimistic(current => [...current, { scopeKey, baselineCount, id: optimisticId, role: "user", text: optimisticContent, created_at: new Date().toISOString(), agent: targetAgent }]);
+      setOptimistic(current => [...current, { scopeKey, baselineCount, id: optimisticId, role: "user", text: optimisticContent, created_at: new Date().toISOString(), agent: targetAgent, recipients }]);
     }
     setSending(true); setError(null); updateFollowing(true);
     let createdDraftSession: GroupSession | PrivateSession | ProjectSession | null = null;
@@ -1135,7 +1136,7 @@ export default function ChatStage(p: Props) {
         ? draftWikiRefs.map(({ source_id, rel_path, section }) => ({ source_id, rel_path, section: section ?? null }))
         : null;
       if (group) {
-        await invoke("agent_group_send", { groupId: effectiveScope.groupId, targetAgent, models: p.collaborationModels, efforts: p.collaborationEfforts ?? {}, tiers: p.collaborationTiers ?? {}, text: content, wikiRefs: wikiRefsPayload });
+        await invoke("agent_group_send", { groupId: effectiveScope.groupId, targetAgent: recipients.join(","), models: p.collaborationModels, efforts: p.collaborationEfforts ?? {}, tiers: p.collaborationTiers ?? {}, text: content, wikiRefs: wikiRefsPayload });
       } else {
         await invoke("agent_send", {
           ...effectiveScope,
@@ -1177,7 +1178,11 @@ export default function ChatStage(p: Props) {
     catch (cause) { setError(String(cause)); if (reportFailure) throw cause; } finally { setActing(false); }
   }
   function author(message: Message) { return message.role === "user" ? "我" : agentName(message.agent ?? agent); }
-  function quote(message: Message) { setReply({ author: author(message), text: message.text }); input.current?.focus(); }
+  function quote(message: Message) {
+    const agents = message.role === "user" ? quotedRecipients(message, members, agent) : [message.agent ?? agent];
+    setReply({ author: author(message), text: message.text, agents });
+    input.current?.focus();
+  }
   function editText(event: ChangeEvent<HTMLTextAreaElement>) {
     const field = event.currentTarget;
     const inputType = (event.nativeEvent as InputEvent | undefined)?.inputType ?? "";
@@ -1254,7 +1259,7 @@ export default function ChatStage(p: Props) {
         role="log"
         aria-label="聊天消息"
       >
-        {!hasMessages && <div className="conversation-welcome"><div className={`welcome-mark ${group ? "group-mark" : ""}`}>{group ? <Icon name="group" size={37} /> : <Icon name="spark" size={37} />}</div><h2>{p.isDraft || p.session ? "一个需求，一段新对话" : group ? "围绕一个目标，一起讨论。" : "今天，想一起完成什么？"}</h2><p>{p.isDraft ? "直接输入你的需求，发送首条消息后将自动创建并命名会话。" : p.session ? p.session.archived ? "这个会话已归档，恢复后可继续讨论。" : "告诉成员这次要完成什么。这个会话从空上下文开始。" : group ? "直接发消息，成员会一起协调分工；@ 谁就只交给谁。" : `讨论一个想法，写一段代码，或把手头的事情交给 ${agentName(agent)}。`}</p><div className="prompt-suggestions">{(group ? ["一起梳理这个需求", "帮我检查一下方案"] : ["帮我理清一个想法", "一起开始一个新任务", "帮我检查一段代码"]).map(prompt => <button disabled={!!p.session?.archived} key={prompt} onClick={() => { setText(prompt); input.current?.focus(); }}>{prompt}<Icon name="right" size={14} /></button>)}</div></div>}
+        {!hasMessages && <div className="conversation-welcome"><div className={`welcome-mark ${group ? "group-mark" : ""}`}>{group ? <Icon name="group" size={37} /> : <Icon name="spark" size={37} />}</div><h2>{p.isDraft || p.session ? "一个需求，一段新对话" : group ? "围绕一个目标，一起讨论。" : "今天，想一起完成什么？"}</h2><p>{p.isDraft ? "直接输入你的需求，发送首条消息后将自动创建并命名会话。" : p.session ? p.session.archived ? "这个会话已归档，恢复后可继续讨论。" : "告诉成员这次要完成什么。这个会话从空上下文开始。" : group ? `直接发消息，由当前对话者 ${agentName(agent)} 回答；@ 谁就只交给谁。` : `讨论一个想法，写一段代码，或把手头的事情交给 ${agentName(agent)}。`}</p><div className="prompt-suggestions">{(group ? ["一起梳理这个需求", "帮我检查一下方案"] : ["帮我理清一个想法", "一起开始一个新任务", "帮我检查一段代码"]).map(prompt => <button disabled={!!p.session?.archived} key={prompt} onClick={() => { setText(prompt); input.current?.focus(); }}>{prompt}<Icon name="right" size={14} /></button>)}</div></div>}
         {visibleMessages.map(message => {
           const isUser = message.role === "user";
           if (isDelegationReceipt(message)) {
@@ -1290,9 +1295,12 @@ export default function ChatStage(p: Props) {
               onNotify={notify}
             />
           ) : null;
+          const messageAgent = message.agent ?? agent;
+          const canTerminateMessage = group && !isUser && message.active && desktop && !!task && !["cancelling", "cancelled", "completed"].includes(task.status) && members.includes(messageAgent);
           const actionButtons = (
             <div className="message-actions">
               <button type="button" disabled={!message.text} onClick={() => quote(message)} aria-label={`回复${isUser ? "我的" : `${author(message)} 的`}消息`} title="回复"><Icon name="reply" size={14} /></button>
+              {canTerminateMessage && <button type="button" disabled={acting} onClick={() => void action("group_task_control", { taskId: task!.id, action: `cancel_${messageAgent}#${message.messageIds.at(-1)}` })} aria-label={`终止 ${author(message)} 的回答`} title={`只终止 ${agentName(messageAgent)} 当前这条回答，其他成员继续`}><Icon name="stop" size={14} /></button>}
               {!isUser && message.text && desktop && <button type="button" onClick={() => setArchiveTarget({ title: `${title} 结论沉淀`, content: message.text.trim() })} aria-label="沉淀到知识库" title="沉淀到知识库（写入 00-inbox/）"><Icon name="download" size={14} /></button>}
               {!isUser && desktop && <button type="button" onClick={() => void handleForkMessage(message.id)} aria-label="从这里分叉" title="从这里分叉新会话（带入截至本条消息的摘要）"><Icon name="gitBranch" size={14} /></button>}
               <MessageCopyButton text={message.text} onNotify={notify} />

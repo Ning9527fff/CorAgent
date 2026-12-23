@@ -7,7 +7,7 @@ export interface PrivateSession { id: string; agent_id: string; name: string; ar
 export interface ProjectSession { id: string; project_id: string; name: string; archived: boolean; is_default?: boolean; is_scheduled?: boolean; created_at: string; preview: string | null; updated_at: string | null; status: string | null }
 export interface Model { model: string; displayName: string; isDefault: boolean; supportedReasoningEfforts?: { reasoningEffort: string; description: string }[]; defaultReasoningEffort?: string; serviceTiers?: { id: string; name: string; description: string }[] }
 export interface Probe { version: string; executable: string; auth: string | null; requires_auth: boolean; models: Model[]; sidebar_warning: string | null }
-export interface Message { agent?: string; id: string; role: string; text: string; created_at: string | null }
+export interface Message { agent?: string; recipients?: string[]; id: string; role: string; text: string; created_at: string | null }
 export interface GroupTask {
   id: string; conversation_id: string; objective: string; status: string;
   current_agent: string; codex_model: string; deepseek_model: string;

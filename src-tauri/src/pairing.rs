@@ -389,7 +389,7 @@ async fn guide_v2(State(state): State<Server>, headers: HeaderMap) -> Response {
             "只允许本机直接请求。",
         );
     }
-    Json(json!({"protocol_version":2,"supported_runtimes":agents::PROVIDERS.iter().map(|(provider,runtime)|json!({"provider_kind":provider,"runtime_kind":runtime})).collect::<Vec<_>>(),"claim_method":"POST","claim_path":"/local/v2/pairings/claim","request_fields":{"protocol_version":2,"server_instance_id":"邀请中的实例 ID","invitation_id":"邀请 ID","pairing_code":"配对码","request_id":"自行生成 UUID，重试保持不变","provider_kind":"自己识别的厂商","runtime_kind":"自己识别的实际组件，必须匹配 supported_runtimes","runtime_hint":{"executable_path":"可选的绝对路径，仅作核验线索，不作为命令执行","version":"可选"}},"poll":"GET /local/v2/pairings/{claim_id}；Authorization: Bearer <claim_token>；每秒一次，最多 60 秒，重试会替换旧凭证。","security":"使用你自己的工具发送请求，不转交给另一位 Agent。不提交凭证、环境变量、命令参数，不安装软件或修改原厂配置。","completion":"202 只表示检查已受理；查询返回 active 后才报告接入成功，并说明 verified_provider_kind、verified_runtime_kind 和版本。Gemini 后续由 Gemini CLI ACP 执行，Antigravity 尚未适配。"})).into_response()
+    Json(json!({"protocol_version":2,"supported_runtimes":agents::PROVIDERS.iter().map(|(provider,runtime)|json!({"provider_kind":provider,"runtime_kind":runtime})).collect::<Vec<_>>(),"claim_method":"POST","claim_path":"/local/v2/pairings/claim","request_fields":{"protocol_version":2,"server_instance_id":"邀请中的实例 ID","invitation_id":"邀请 ID","pairing_code":"配对码","request_id":"自行生成 UUID，重试保持不变","provider_kind":"自己识别的厂商","runtime_kind":"自己识别的实际组件，必须匹配 supported_runtimes","runtime_hint":{"executable_path":"可选的绝对路径，仅作核验线索，不作为命令执行","version":"可选"}},"poll":"GET /local/v2/pairings/{claim_id}；Authorization: Bearer <claim_token>；每秒一次，最多 60 秒，重试会替换旧凭证。","security":"使用你自己的工具发送请求，不转交给另一位 Agent。不提交凭证、环境变量、命令参数，不安装软件或修改原厂配置。","completion":"202 只表示检查已受理；查询返回 active 后才报告接入成功，并说明 verified_provider_kind、verified_runtime_kind 和版本。Gemini 与 Antigravity 各自作为独立成员使用 ACP 执行。"})).into_response()
 }
 
 pub fn invitation(
@@ -494,7 +494,7 @@ async fn claim_impl(
     });
     if runtime.is_none() || !agents::supports_runtime(&request.provider_kind, runtime.unwrap_or(""))
     {
-        return error(StatusCode::BAD_REQUEST,"runtime_not_supported","未适配此厂商与运行组件组合；Gemini 目前支持 Gemini CLI ACP，不支持 Antigravity，也不会转给 Codex。");
+        return error(StatusCode::BAD_REQUEST,"runtime_not_supported","未适配此厂商与运行组件组合；Gemini 使用 Gemini CLI ACP，Antigravity 使用 Antigravity CLI (agy) ACP，均不会转给 Codex。");
     }
     if request.server_instance_id != state.service.instance {
         return error(

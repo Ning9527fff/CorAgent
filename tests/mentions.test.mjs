@@ -5,12 +5,16 @@ import { readFile } from "node:fs/promises";
 
 const server = await createServer({ server: { middlewareMode: true }, appType: "custom" });
 after(() => server.close());
-const { activeMention, insertMention, mentionSegments, messageRecipients } = await server.ssrLoadModule("/src/features/chats/mentions.ts");
+const { activeMention, insertMention, mentionSegments, messageRecipients, quotedRecipients } = await server.ssrLoadModule("/src/features/chats/mentions.ts");
 const { formatReplyPreview } = await server.ssrLoadModule("/src/features/chats/replyPreview.ts");
 
-test("broadcasts unaddressed messages and limits explicit mentions using the backend routing cases", async () => {
+test("routes unaddressed messages to the default target and limits explicit mentions using the backend routing cases", async () => {
   const cases = JSON.parse(await readFile(new URL("./fixtures/group-routing.json", import.meta.url), "utf8"));
-  for (const { text, members, expected } of cases) assert.deepEqual(messageRecipients(text, members), expected, text);
+  for (const { text, members, default: fallback, expected } of cases) assert.deepEqual(messageRecipients(text, members, fallback), expected, text);
+  assert.deepEqual(messageRecipients("继续", ["codex", "deepseek"], "gemini"), ["codex"]);
+  assert.deepEqual(messageRecipients("继续", ["codex", "deepseek"]), ["codex"]);
+  assert.deepEqual(messageRecipients("继续", ["codex", "deepseek"], ["deepseek", "codex"]), ["deepseek", "codex"]);
+  assert.deepEqual(messageRecipients("@Codex 继续", ["codex", "deepseek"], ["deepseek"]), ["codex"]);
 });
 
 test("opens mentions after a previous member, body text and a newline", () => {
@@ -65,4 +69,16 @@ test("tokenizes @反重力, @Antigravity, and @Trae mention segments with provid
     { text: "@Trae", agentId: "trae", provider: "trae" },
     { text: "@antigravity", agentId: "antigravity", provider: "antigravity" },
   ]);
+});
+
+test("quoting a multi-recipient reply twice keeps every recipient still in the group", () => {
+  const members = ["codex", "deepseek", "claude"];
+  // "@Claude @Codex 一起看" -> quote, send "继续" -> quote "继续" again.
+  const first = quotedRecipients({ text: "@claude @codex 一起看", agent: "claude" }, members, "deepseek");
+  assert.deepEqual(first, ["claude", "codex"]);
+  const followUp = { text: "继续", agent: first[0], recipients: first };
+  assert.deepEqual(quotedRecipients(followUp, members, "deepseek"), ["claude", "codex"]);
+  assert.deepEqual(quotedRecipients(followUp, ["codex", "deepseek"], "deepseek"), ["codex"]);
+  assert.deepEqual(quotedRecipients(followUp, ["deepseek"], "deepseek"), ["deepseek"]);
+  assert.deepEqual(quotedRecipients({ ...followUp, text: "@deepseek 看看" }, members, "codex"), ["deepseek"]);
 });

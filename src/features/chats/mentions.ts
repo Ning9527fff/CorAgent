@@ -149,7 +149,7 @@ export function insertMention(text: string, start: number, end: number, name: st
   return { text: prefix + insertion + text.slice(end), cursor: from + insertion.length };
 }
 
-export function messageRecipients(text: string, members: string[]) {
+export function messageRecipients(text: string, members: string[], fallback?: string | string[]) {
   const targets = mentionTargets(members);
   const named: string[] = [];
   let fence: { marker: string; length: number } | null = null;
@@ -193,5 +193,14 @@ export function messageRecipients(text: string, members: string[]) {
       }
     }
   }
-  return named.length ? named : members;
+  if (named.length) return named;
+  const kept = [fallback ?? []].flat().flatMap(value => value.split(",")).filter(id => members.includes(id));
+  if (kept.length) return kept;
+  return members.slice(0, 1);
+}
+
+// Recipients for replying to a user message: explicit mentions, else everyone it was delivered to.
+export function quotedRecipients(message: { text: string; agent?: string; recipients?: string[] }, members: string[], current: string) {
+  const stored = (message.recipients?.length ? message.recipients : [message.agent ?? ""]).filter(id => members.includes(id));
+  return messageRecipients(message.text, members, stored.length ? stored : current);
 }

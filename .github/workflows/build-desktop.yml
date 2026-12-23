@@ -132,7 +132,39 @@ jobs:
       - name: Build macOS (.app + .dmg)
         if: matrix.platform == 'macos'
         shell: bash
+        env:
+          RAW_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          RAW_APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          RAW_APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          RAW_APPLE_PROVIDER_SHORT_NAME: ${{ secrets.APPLE_PROVIDER_SHORT_NAME }}
         run: |
+          set -euo pipefail
+          export_if_nonempty() {
+            local target_var="$1"
+            local raw_val="$2"
+            if [ -n "${raw_val}" ]; then
+              export "${target_var}=${raw_val}"
+            else
+              unset "${target_var}"
+            fi
+          }
+          export_if_nonempty APPLE_CERTIFICATE "${RAW_APPLE_CERTIFICATE:-}"
+          export_if_nonempty APPLE_CERTIFICATE_PASSWORD "${RAW_APPLE_CERTIFICATE_PASSWORD:-}"
+          export_if_nonempty APPLE_SIGNING_IDENTITY "${RAW_APPLE_SIGNING_IDENTITY:-}"
+          export_if_nonempty APPLE_API_KEY "${RAW_APPLE_API_KEY:-}"
+          export_if_nonempty APPLE_API_ISSUER "${RAW_APPLE_API_ISSUER:-}"
+          export_if_nonempty APPLE_API_KEY_PATH "${RAW_APPLE_API_KEY_PATH:-}"
+          export_if_nonempty APPLE_ID "${RAW_APPLE_ID:-}"
+          export_if_nonempty APPLE_PASSWORD "${RAW_APPLE_PASSWORD:-}"
+          export_if_nonempty APPLE_TEAM_ID "${RAW_APPLE_TEAM_ID:-}"
+          export_if_nonempty APPLE_PROVIDER_SHORT_NAME "${RAW_APPLE_PROVIDER_SHORT_NAME:-}"
+
           npx tauri build --config src-tauri/tauri.macos.conf.json --target "${{ matrix.target }}"
 
       - name: Build macOS relay binary
@@ -156,18 +188,12 @@ jobs:
       - name: Collect macOS artifacts and checksums
         if: matrix.platform == 'macos'
         shell: bash
+        env:
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
           BUNDLE_DIR="src-tauri/target/${{ matrix.target }}/release/bundle"
-
-          shopt -s nullglob
-          DMGS=("${BUNDLE_DIR}/dmg/"*.dmg)
-          if [ ${#DMGS[@]} -eq 0 ]; then
-            echo "No .dmg produced in ${BUNDLE_DIR}/dmg" >&2
-            exit 1
-          fi
-          cp "${DMGS[@]}" release-assets/
 
           APP_DIR="${BUNDLE_DIR}/macos/AgentCrew.app"
           if [ ! -d "${APP_DIR}" ]; then
@@ -175,6 +201,38 @@ jobs:
             exit 1
           fi
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+
+          if [ -z "${RAW_APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "APPLE_SIGNING_IDENTITY not configured; applying ad-hoc deep bundle signature..."
+            xattr -cr "${APP_DIR}"
+            codesign --force --deep --sign - "${APP_DIR}"
+            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+            DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/agentcrew-dmg.XXXXXX")"
+            trap 'rm -rf "${DMG_STAGE}"' EXIT
+            ditto "${APP_DIR}" "${DMG_STAGE}/AgentCrew.app"
+            ln -s /Applications "${DMG_STAGE}/Applications"
+            hdiutil create \
+              -volname "AgentCrew" \
+              -srcfolder "${DMG_STAGE}" \
+              -ov \
+              -format UDZO \
+              "release-assets/AgentCrew_${VERSION}_${{ matrix.arch }}.dmg"
+            rm -rf "${DMG_STAGE}"
+            trap - EXIT
+          else
+            echo "APPLE_SIGNING_IDENTITY configured; verifying commercial bundle signature..."
+            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+            shopt -s nullglob
+            DMGS=("${BUNDLE_DIR}/dmg/"*.dmg)
+            if [ ${#DMGS[@]} -eq 0 ]; then
+              echo "No .dmg produced in ${BUNDLE_DIR}/dmg" >&2
+              exit 1
+            fi
+            cp "${DMGS[@]}" release-assets/
+          fi
+
           ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "release-assets/AgentCrew_${VERSION}_${{ matrix.arch }}.app.zip"
 
           RELAY_BIN="src-tauri/target/${{ matrix.target }}/release/agentcrew-relay"
@@ -252,13 +310,72 @@ jobs:
           path: all-artifacts
           merge-multiple: true
 
-      - name: Combine checksums
+      - name: Combine checksums and generate Homebrew Cask
         shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd all-artifacts
           cat SHA256SUMS-*.txt > SHA256SUMS.txt
           rm -f SHA256SUMS-*.txt
+
+          VERSION="${TAG#v}"
+          ARM_ZIP="AgentCrew_${VERSION}_aarch64.app.zip"
+          INTEL_ZIP="AgentCrew_${VERSION}_x64.app.zip"
+
+          ARM_SHA256="$(awk -v target="${ARM_ZIP}" 'NF >= 2 { f = $2; sub(/^\*/, "", f); if (f == target) { print tolower($1); exit } }' SHA256SUMS.txt)"
+          INTEL_SHA256="$(awk -v target="${INTEL_ZIP}" 'NF >= 2 { f = $2; sub(/^\*/, "", f); if (f == target) { print tolower($1); exit } }' SHA256SUMS.txt)"
+
+          if [ -z "${ARM_SHA256}" ] || [ -z "${INTEL_SHA256}" ]; then
+            echo "Missing macOS .app.zip SHA-256 in SHA256SUMS.txt for version ${VERSION} (arm=${ARM_SHA256:-missing}, intel=${INTEL_SHA256:-missing})" >&2
+            cat SHA256SUMS.txt >&2
+            exit 1
+          fi
+
+          cat > agentcrew.rb <<EOF
+          cask "agentcrew" do
+            arch arm: "aarch64", intel: "x64"
+
+            version "${VERSION}"
+
+            on_arm do
+              sha256 "${ARM_SHA256}"
+            end
+            on_intel do
+              sha256 "${INTEL_SHA256}"
+            end
+
+            url "https://github.com/${GH_REPO}/releases/download/v#{version}/AgentCrew_#{version}_#{arch}.app.zip"
+            name "AgentCrew"
+            desc "Local multi-AI-agent collaboration desktop workspace"
+            homepage "https://github.com/${GH_REPO}"
+
+            depends_on macos: ">= :monterey"
+
+            app "AgentCrew.app"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-cr", "#{appdir}/AgentCrew.app"],
+                             sudo: false
+            end
+
+            zap trash: [
+              "~/Library/Application Support/local.agentcrew.desktop",
+              "~/Library/Caches/local.agentcrew.desktop",
+              "~/Library/Preferences/local.agentcrew.desktop.plist",
+              "~/Library/Saved Application State/local.agentcrew.desktop.savedState",
+            ]
+          end
+          EOF
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum agentcrew.rb >> SHA256SUMS.txt
+          else
+            shasum -a 256 agentcrew.rb >> SHA256SUMS.txt
+          fi
           ls -lh
 
       - name: Create or update GitHub Release
@@ -269,10 +386,36 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## macOS 快速安装（免 Gatekeeper“已损坏”拦截）
+
+          1. **方式一：终端一行命令直接安装（推荐，免弹窗拦截）**
+             \`\`\`bash
+             curl -fsSL https://raw.githubusercontent.com/${GH_REPO}/main/scripts/install-macos.sh | bash
+             \`\`\`
+          2. **方式二：Homebrew Tap Cask 安装（兼容 Homebrew 7 Tap Trust，内置 \`postflight\` 自动去隔离）**
+             \`\`\`bash
+             brew tap ${GH_REPO%%/*}/agentcrew https://github.com/${GH_REPO}.git
+             brew trust --cask ${GH_REPO%%/*}/agentcrew/agentcrew 2>/dev/null || true
+             brew install --cask ${GH_REPO%%/*}/agentcrew/agentcrew
+             \`\`\`
+          3. **方式三：手动下载 \`.dmg\` 拖入 Applications 后首次打开解锁**
+             \`\`\`bash
+             xattr -cr /Applications/AgentCrew.app && open /Applications/AgentCrew.app
+             \`\`\`
+
+          ---
+
+          EOF
+
+          if AUTO_NOTES="$(gh api "repos/${GH_REPO}/releases/generate-notes" -f tag_name="${TAG}" -q .body 2>/dev/null)" && [ -n "${AUTO_NOTES}" ]; then
+            printf '%s\n' "${AUTO_NOTES}" >> release-notes.md
+          fi
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" all-artifacts/* --clobber
           else
             gh release create "${TAG}" all-artifacts/* \
               --title "AgentCrew ${TAG}" \
-              --generate-notes
+              --notes-file release-notes.md
           fi

@@ -8,3 +8,10 @@ src-tauri/gen/
 .idea/
 .DS_Store
 .lark-auth-qr.png
+MyMindRecord.md
+.agents/
+.claude/
+.codex/
+.github/
+tmp.txt
+todo.md
