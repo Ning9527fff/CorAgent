@@ -183,11 +183,17 @@ fn parse_models(control_response: &Value) -> Result<Vec<Value>, String> {
             .iter()
             .map(|l| json!({"reasoningEffort": l, "description": effort_description(l)}))
             .collect();
+        // Only a non-empty string is a trustworthy concrete model ID; the UI shows it
+        // alongside the alias value without changing what is passed to `--model`.
+        let resolved_model = item["resolvedModel"]
+            .as_str()
+            .map(str::trim)
+            .filter(|resolved| !resolved.is_empty());
         models.push(json!({
             "model": value,
             "displayName": item["displayName"].as_str().filter(|n| !n.is_empty()).unwrap_or(value),
             "description": item["description"].as_str().unwrap_or(""),
-            "resolvedModel": item["resolvedModel"],
+            "resolvedModel": resolved_model,
             "isDefault": value == "default",
             "supportedReasoningEfforts": efforts,
             "defaultReasoningEffort": default_effort,
@@ -1257,10 +1263,13 @@ mod tests {
 
     fn sample_initialize_response() -> Value {
         json!({"type":"control_response","response":{"subtype":"success","request_id":"agentcrew-models","response":{"models":[
-            {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"d","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsThinkingOff":false},
+            {"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","description":"d","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsThinkingOff":false},
             {"value":"claude-fable-5-2","resolvedModel":"claude-fable-5-2","displayName":"Fable","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
             {"value":"plain","displayName":"","supportsEffort":false},
             {"value":"thinker","supportsEffort":true,"supportedEffortLevels":["low","high"],"supportsThinkingOff":true},
+            {"value":"spaced","resolvedModel":"  claude-sonnet-5-6  ","displayName":"Spaced"},
+            {"value":"blank","resolvedModel":"   ","displayName":"Blank"},
+            {"value":"nested","resolvedModel":{"id":"claude-haiku-5-5"},"displayName":"Nested"},
             {"displayName":"no value"}
         ]}}})
     }
@@ -1269,9 +1278,28 @@ mod tests {
     fn parses_models_from_initialize_response() {
         let models = parse_models(&sample_initialize_response()).unwrap();
         let ids: Vec<&str> = models.iter().filter_map(|m| m["model"].as_str()).collect();
-        assert_eq!(ids, vec!["default", "claude-fable-5-2", "plain", "thinker"]);
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "claude-fable-5-2",
+                "plain",
+                "thinker",
+                "spaced",
+                "blank",
+                "nested"
+            ]
+        );
         assert_eq!(models[0]["isDefault"], true);
         assert_eq!(models[1]["isDefault"], false);
+        // The alias value stays the selection key while resolvedModel carries the concrete ID.
+        assert_eq!(models[0]["resolvedModel"], "claude-opus-5-6");
+        assert_eq!(models[1]["resolvedModel"], "claude-fable-5-2");
+        assert_eq!(models[4]["resolvedModel"], "claude-sonnet-5-6");
+        assert!(models[2]["resolvedModel"].is_null());
+        assert!(models[3]["resolvedModel"].is_null());
+        assert!(models[5]["resolvedModel"].is_null());
+        assert!(models[6]["resolvedModel"].is_null());
         let efforts = |m: &Value| -> Vec<String> {
             m["supportedReasoningEfforts"]
                 .as_array()

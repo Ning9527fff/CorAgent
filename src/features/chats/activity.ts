@@ -127,6 +127,12 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       }
       continue;
     }
+    // 跨端任务的状态与结果条目单独成块；其他系统消息仍不进入聊天流。
+    if (message.role === "system" && message.id.startsWith("remote-dispatch:")) {
+      blocks.push({ ...message, activity: [], messageIds: [message.id], startedAt: null, endedAt: null, active: false });
+      current = undefined;
+      continue;
+    }
     if (message.role === "user" || message.role === "assignment") {
       startedAt = message.created_at;
       current = undefined;

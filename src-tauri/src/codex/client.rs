@@ -21,7 +21,7 @@ pub(super) fn take_ephemeral_thread(thread: &str) -> bool {
 
 pub(super) struct Client {
     pub(super) child: Mutex<Child>,
-    pub(super) input: Mutex<ChildStdin>,
+    pub(super) input: Arc<Mutex<ChildStdin>>,
     pub(super) pending: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
     pub(super) compact_waiters: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
     pub(super) approvals: Mutex<HashMap<String, Value>>,
@@ -67,7 +67,7 @@ impl Client {
         let stderr = child.stderr.take().ok_or("Codex stderr 不可用")?;
         let client = Arc::new(Self {
             child: Mutex::new(child),
-            input: Mutex::new(input),
+            input: Arc::new(Mutex::new(input)),
             pending: Mutex::new(HashMap::new()),
             compact_waiters: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
@@ -226,6 +226,9 @@ impl Client {
         let method = message["method"].as_str().unwrap_or("");
         let p = &message["params"];
         if let Some(id) = message.get("id") {
+            if method == "item/tool/call" {
+                return self.dispatch_tool_call(id, p);
+            }
             if matches!(
                 method,
                 "item/commandExecution/requestApproval"
@@ -610,6 +613,7 @@ impl Client {
                     .lock()
                     .unwrap()
                     .retain(|_, value| value["params"]["threadId"] != thread);
+                crate::collaboration::message_query::forget_thread_bindings(thread);
                 let is_ephemeral_thread = take_ephemeral_thread(thread);
                 if is_ephemeral_thread {
                     let archive_id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -646,6 +650,48 @@ impl Client {
             }
             _ => (),
         }
+        Ok(())
+    }
+
+    /// Handles `item/tool/call` without blocking the shared stdout reader:
+    /// validation, duplicate waits, budget accounting and the query all run on
+    /// a worker thread so approvals, interrupts and turn events keep flowing.
+    fn dispatch_tool_call(&self, id: &Value, params: &Value) -> Result<(), String> {
+        let request_id = id.clone();
+        let params = params.clone();
+        let database = self.database.clone();
+        let input = self.input.clone();
+        std::thread::spawn(move || {
+            use crate::collaboration::message_query;
+            let prepared = match message_query::prepare_tool_call(&database, &params) {
+                Ok(prepared) => prepared,
+                Err(message) => {
+                    // A cancelled, replaced or finished turn must not receive a
+                    // stale error reply; only reply while the session turn is
+                    // still active (or when the request carried no session).
+                    if !tool_reply_allowed(&database, &params) {
+                        return;
+                    }
+                    write_tool_reply(
+                        &input,
+                        json!({
+                            "id": request_id,
+                            "result": message_query::tool_error_result(&message)
+                        }),
+                    );
+                    return;
+                }
+            };
+            let result = match prepared.duplicate {
+                Some(duplicate) => duplicate,
+                None => message_query::complete_tool_call(&database, &prepared),
+            };
+            // A cancelled or replaced turn must not receive a stale reply.
+            if message_query::validate_binding_now(&database, &prepared.binding).is_err() {
+                return;
+            }
+            write_tool_reply(&input, json!({ "id": request_id, "result": result }));
+        });
         Ok(())
     }
 
@@ -723,6 +769,9 @@ impl Client {
         let store = Store {
             path: self.database.clone(),
         };
+        for thread in &threads {
+            crate::collaboration::message_query::forget_thread_bindings(thread);
+        }
         if let Ok(mut connection) = store.connect() {
             for thread in threads {
                 let cid: Option<String> = connection
@@ -795,6 +844,40 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// Writes a JSON-RPC reply for a dynamic tool call to Codex stdin.
+fn write_tool_reply(input: &Arc<Mutex<ChildStdin>>, reply: Value) {
+    let Ok(mut input) = input.lock() else {
+        return;
+    };
+    let _ = writeln!(input, "{reply}").and_then(|_| input.flush());
+}
+
+/// Errors discovered before a turn binding exists are only answered while the
+/// addressed session turn is still active; cancelled/finished turns get no
+/// stale reply. Requests without session identifiers still receive the error.
+fn tool_reply_allowed(database: &Path, params: &Value) -> bool {
+    let (Some(thread), Some(turn)) = (
+        params["threadId"].as_str().filter(|s| !s.trim().is_empty()),
+        params["turnId"].as_str().filter(|s| !s.trim().is_empty()),
+    ) else {
+        return true;
+    };
+    let Ok(connection) = (Store {
+        path: database.to_path_buf(),
+    })
+    .connect()
+    else {
+        return false;
+    };
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE thread_id=?1 AND turn_id=?2 AND status IN ('starting','running','waiting_approval'))",
+            params![thread, turn],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
 }
 
 pub(super) fn model_catalog(client: &Client) -> Result<Vec<Value>, String> {

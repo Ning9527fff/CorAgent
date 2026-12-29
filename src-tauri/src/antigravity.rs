@@ -143,7 +143,7 @@ mod tests {
         let conn = store.connect().unwrap();
         let q_ver = "PRAGMA user_version";
         let ver: u32 = conn.query_row(q_ver, [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 39);
+        assert_eq!(ver, 40);
         let tbl_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1";
         for tbl in ["antigravity_sessions", "trae_sessions"] {
             let cnt: i64 = conn.query_row(tbl_sql, [tbl], |r| r.get(0)).unwrap();

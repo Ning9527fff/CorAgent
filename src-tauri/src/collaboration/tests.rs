@@ -75,8 +75,46 @@ fn recipient_selection_broadcasts_by_default_and_respects_explicit_mentions() {
                 &dir.path().join("groups"),
             )
             .unwrap();
-            let default_target = case["default"].as_str().unwrap_or("");
-        let actual = message_recipients_with(&store, &group.id, case["text"].as_str().unwrap(), default_target).unwrap();
+        let default_target = case["default"].as_str().unwrap_or("");
+        let text = case["text"].as_str().unwrap();
+        let mut actual =
+            message_recipients_with(&store, &group.id, text, default_target).unwrap();
+        if let Some(room) = case.get("room") {
+            let peers = room["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|address| {
+                    let address = address.as_str().unwrap();
+                    let (handle, agent_id) = address[1..].split_once('/').unwrap();
+                    serde_json::from_value(json!({
+                        "address": address, "handle": handle, "user_display_name": handle,
+                        "agent_id": agent_id, "agent_display_name": agent_id,
+                        "provider_kind": agent_id, "model_hint": null,
+                        "capabilities": ["discuss"], "availability": "online", "updated_at": ""
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            let directory = crate::relay_client::RoomDirectory {
+                server_url: String::new(),
+                room_id: String::new(),
+                my_handle: room["my_handle"].as_str().unwrap().to_owned(),
+                peers,
+            };
+            let members = store.group(&group.id).unwrap().members;
+            let targets = crate::agents::mention_targets(&store, &members).unwrap();
+            let scanned = scan_mentions(text, &targets, Some(&directory));
+            assert_eq!(json!(scanned.remote), case["remote"], "{text}");
+            assert_eq!(
+                json!(scanned.invalid),
+                case.get("invalid").cloned().unwrap_or_else(|| json!([])),
+                "{text}"
+            );
+            if !scanned.local.is_empty() || !scanned.remote.is_empty() {
+                actual = scanned.local;
+            }
+        }
         assert_eq!(json!(actual), case["expected"], "{}", case["text"]);
     }
 }
@@ -1874,6 +1912,7 @@ fn interjection_mentioning_gemini_cancels_only_gemini_queued_dispatches() {
         &models,
         None,
         prev,
+        None,
     )
     .unwrap();
 
@@ -1941,6 +1980,7 @@ fn interjection_defaults_to_current_speaker_and_only_cancels_its_queued_dispatch
         &models,
         None,
         prev,
+        None,
     )
     .unwrap();
 
@@ -1984,6 +2024,7 @@ fn interjection_defaults_to_current_speaker_and_only_cancels_its_queued_dispatch
         &models,
         None,
         prev2,
+        None,
     )
     .unwrap();
     let system_count_after: i64 = conn
@@ -2049,6 +2090,7 @@ fn interjection_preserves_selected_delivered_and_queued_receipts_and_annotates_s
         &models,
         None,
         prev,
+        None,
     )
     .unwrap();
 
@@ -2210,6 +2252,7 @@ fn interjection_after_mentioning_a_keeps_a_running_and_handles_b_for_b_only() {
         &models,
         None,
         prev,
+        None,
     )
     .unwrap();
 
@@ -2392,6 +2435,7 @@ fn closing_turn_completion_preserves_new_user_message_arriving_mid_turn() {
         &models,
         None,
         prev,
+        None,
     )
     .unwrap();
 

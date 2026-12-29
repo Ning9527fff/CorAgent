@@ -5,12 +5,25 @@ import { readFile } from "node:fs/promises";
 
 const server = await createServer({ server: { middlewareMode: true }, appType: "custom" });
 after(() => server.close());
-const { activeMention, insertMention, mentionSegments, messageRecipients, quotedRecipients } = await server.ssrLoadModule("/src/features/chats/mentions.ts");
+const { activeMention, insertMention, mentionSegments, messageRecipients, quotedRecipients, scanMentions } = await server.ssrLoadModule("/src/features/chats/mentions.ts");
 const { formatReplyPreview } = await server.ssrLoadModule("/src/features/chats/replyPreview.ts");
 
 test("routes unaddressed messages to the default target and limits explicit mentions using the backend routing cases", async () => {
   const cases = JSON.parse(await readFile(new URL("./fixtures/group-routing.json", import.meta.url), "utf8"));
-  for (const { text, members, default: fallback, expected } of cases) assert.deepEqual(messageRecipients(text, members, fallback), expected, text);
+  for (const { text, members, default: fallback, expected, room, remote, invalid } of cases) {
+    const directory = room && {
+      my_handle: room.my_handle,
+      peers: room.peers.map(address => {
+        const [handle, agent_id] = address.slice(1).split("/");
+        return { address, handle, agent_id };
+      }),
+    };
+    assert.deepEqual(messageRecipients(text, members, fallback, directory), expected, text);
+    if (!directory) continue;
+    const scanned = scanMentions(text, members, directory);
+    assert.deepEqual(scanned.remote, remote, text);
+    assert.deepEqual(scanned.invalid, invalid ?? [], text);
+  }
   assert.deepEqual(messageRecipients("继续", ["codex", "deepseek"], "gemini"), ["codex"]);
   assert.deepEqual(messageRecipients("继续", ["codex", "deepseek"]), ["codex"]);
   assert.deepEqual(messageRecipients("继续", ["codex", "deepseek"], ["deepseek", "codex"]), ["deepseek", "codex"]);

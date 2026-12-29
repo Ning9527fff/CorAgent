@@ -14,13 +14,14 @@ import TurnDiffDrawer, { type FilePreviewTarget, type TurnDiffOption } from "./T
 import TurnTimeline from "./TurnTimeline";
 import { buildTimelineTurns } from "./turn-timeline";
 import { isDelegationReceipt, parseDelegationReceipt, replyBlocks, timestamp, type ReplyBlock } from "./activity";
-import { restoreUserDraft } from "./user-message";
+import { parseRemoteUserMessage, restoreUserDraft } from "./user-message";
 import { isImeKeyEvent } from "./ime";
 import ProjectAgentPicker from "./ProjectAgentPicker";
 import ModelConfigPopover from "./ModelConfigPopover";
 import ContextMeter from "./ContextMeter";
 import DelegatedTaskCard from "./DelegatedTaskCard";
-import { activeMention, insertMention, mentionSegments, messageRecipients, quotedRecipients } from "./mentions";
+import { activeMention, insertMention, mentionSegments, messageRecipients, quotedRecipients, scanMentions } from "./mentions";
+import RemoteRecipients, { defaultRemoteMode, type RemoteMode } from "./RemoteRecipients";
 import { formatReplyPreview } from "./replyPreview";
 import GroupMemberStatus from "./GroupMemberStatus";
 import GroupMembers from "./GroupMembers";
@@ -31,6 +32,7 @@ import { createTextPasteAttachment, formatAttachmentSize, isLargeTextPaste, MAX_
 import { useCopyToClipboard } from "./clipboard";
 import { deriveSessionTitle } from "./sessionTitle";
 import { clearSessionOverrides } from "./modelDefaults";
+import { modelLabel } from "./modelCatalog";
 import { agents, agentName, providerKind, mentionName, useAgents, clock, desktop, running, statusLabels, taskLabels, compactContext, forkConversation, type Group, type GroupSession, type PrivateSession, type ProjectSession, type Message, type Probe, type QueuedMessage, type Scope, type Snapshot } from "./api";
 import { gitLiveTurnDiff, gitOverview, type TurnDiffSummary } from "../git/api";
 import type { Project } from "../projects/api";
@@ -49,14 +51,18 @@ import {
 import WikiPickerPopover from "../wiki/WikiPickerPopover";
 import WikiArchiveDialog from "../wiki/WikiArchiveDialog";
 import {
+  getAgentPresence,
   getRelayGroupStatus,
-  RELAY_AVAILABILITY_MAP,
+  PRESENCE_LEGEND,
   RELAY_CAPABILITY_LABELS,
   RELAY_ROOM_MODE_LABELS,
   requestOpenRelaySettingsTab,
+  resolvePeerPresence,
   subscribeRelayStatus,
+  type LocalAgentPresence,
   type SharedGroupStatus,
 } from "./relayApi";
+import PresenceBadge from "./PresenceBadge";
 
 interface Props {
   scope: Scope; scopeKey: string; title: string; group?: Group; project?: Project; agent?: string;
@@ -347,6 +353,34 @@ export default function ChatStage(p: Props) {
     };
   }, [group?.id]);
 
+  const [localPresence, setLocalPresence] = useState<Record<string, LocalAgentPresence>>({});
+
+  useEffect(() => {
+    const gid = group?.id;
+    if (panel !== "members" || !gid) {
+      setLocalPresence({});
+      return;
+    }
+    let active = true;
+    let requestSeq = 0;
+    const loadPresence = () => {
+      const seq = ++requestSeq;
+      void getAgentPresence(gid).then(list => {
+        // Drop responses from a closed panel, switched group or older request.
+        if (!active || seq !== requestSeq) return;
+        const next: Record<string, LocalAgentPresence> = {};
+        for (const item of list) next[item.agent_id] = item;
+        setLocalPresence(next);
+      });
+    };
+    loadPresence();
+    const timer = window.setInterval(loadPresence, 15_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [panel, group?.id]);
+
   function openRelaySettings() {
     requestOpenRelaySettingsTab();
     onSettings();
@@ -604,8 +638,13 @@ export default function ChatStage(p: Props) {
       .sort((a, b) => a.rank - b.rank)
       .map(item => item.id);
   })();
-  const mentionsOpen = mentions && mentionItems.length > 0;
-  const activeMentionIndex = Math.min(mentionIndex, Math.max(0, mentionItems.length - 1));
+  const remoteItems = group && relayStatus
+    ? relayStatus.peers.filter(peer => peer.handle !== relayStatus.my_handle
+        && `${peer.address.slice(1)} ${peer.user_display_name} ${peer.agent_display_name}`.toLowerCase().includes(mentionQuery.trim().toLowerCase()))
+    : [];
+  const mentionChoices = [...mentionItems, ...remoteItems.map(peer => peer.address)];
+  const mentionsOpen = mentions && mentionChoices.length > 0;
+  const activeMentionIndex = Math.min(mentionIndex, Math.max(0, mentionChoices.length - 1));
   const busy = sending || running(snapshot.session?.status) || Object.values(snapshot.sessions ?? {}).some(session => running(session?.status)) || taskActive || (!group && !!snapshot.delegation_active);
   const currentAgentRecord = availableAgents.find(a => a.id === agent);
   const agentUnavailable = !group && !!currentAgentRecord && !currentAgentRecord.available;
@@ -639,8 +678,12 @@ export default function ChatStage(p: Props) {
     setText("");
   }
   const replyAgents = reply?.agents?.filter(id => members.includes(id)) ?? [];
-  const recipients = group ? messageRecipients(text, members, replyAgents.length ? replyAgents : agent) : [agent];
-  const { segments: mentionParts, matched: matchedMentions } = mentionSegments(text, members);
+  const room = group ? relayStatus : null;
+  const recipients = group ? messageRecipients(text, members, replyAgents.length ? replyAgents : agent, room) : [agent];
+  const remoteAddresses = room ? scanMentions(text, members, room).remote : [];
+  const remotePeers = room ? room.peers.filter(peer => peer.handle !== room.my_handle) : [];
+  const [remoteModeChoices, setRemoteModeChoices] = useState<Record<string, RemoteMode>>({});
+  const { segments: mentionParts, matched: matchedMentions } = mentionSegments(text, members, room);
   const knownSkillNames = useMemo(() => new Set(skills.map(skill => skill.name)), [skills]);
   const skillSpans = useMemo(() => {
     const rawSpans = skillCommandSpans(text);
@@ -1080,6 +1123,16 @@ export default function ChatStage(p: Props) {
       return;
     }
     const targetAgent = recipient;
+    const remoteModes: Record<string, RemoteMode> = {};
+    for (const address of remoteAddresses) {
+      const peer = remotePeers.find(item => item.address === address);
+      const mode = remoteModeChoices[address] ?? (peer && defaultRemoteMode(peer));
+      if (!mode) { setError(`${address} 未开放只读或讨论能力，请先显式选择执行模式。`); return; }
+      remoteModes[address] = mode;
+    }
+    if (remoteAddresses.length && (files.length || wikiRefs.length || requestedSkills(text).length)) {
+      setError("跨端任务暂不支持附件、技能和知识库引用，请移除后发送。"); return;
+    }
     if (!members.includes(targetAgent)) { setError("这个 Agent 不在当前群里，请先邀请成员。"); return; }
     const draftText = text;
     const draftFiles = files;
@@ -1136,7 +1189,7 @@ export default function ChatStage(p: Props) {
         ? draftWikiRefs.map(({ source_id, rel_path, section }) => ({ source_id, rel_path, section: section ?? null }))
         : null;
       if (group) {
-        await invoke("agent_group_send", { groupId: effectiveScope.groupId, targetAgent: recipients.join(","), models: p.collaborationModels, efforts: p.collaborationEfforts ?? {}, tiers: p.collaborationTiers ?? {}, text: content, wikiRefs: wikiRefsPayload });
+        await invoke("agent_group_send", { groupId: effectiveScope.groupId, targetAgent: recipients.join(","), models: p.collaborationModels, efforts: p.collaborationEfforts ?? {}, tiers: p.collaborationTiers ?? {}, text: content, wikiRefs: wikiRefsPayload, remoteModes });
       } else {
         await invoke("agent_send", {
           ...effectiveScope,
@@ -1178,6 +1231,14 @@ export default function ChatStage(p: Props) {
     catch (cause) { setError(String(cause)); if (reportFailure) throw cause; } finally { setActing(false); }
   }
   function author(message: Message) { return message.role === "user" ? "我" : agentName(message.agent ?? agent); }
+  /** 仅用于卡片显示：完整远端地址 `@handle/agent` 显示为 `@handle的agent`，其他文本原样返回。 */
+  function cardName(address: string) {
+    return address.replace(/^@([^@/\s]+)\/([^/\s]+)$/, "@$1的$2");
+  }
+  /** 只按远端消息的原始 agent 地址格式化，本地助手的显示名称不做改写。 */
+  function messageCardName(message: Message) {
+    return message.id.startsWith("remote:") && message.agent ? cardName(message.agent) : author(message);
+  }
   function quote(message: Message) {
     const agents = message.role === "user" ? quotedRecipients(message, members, agent) : [message.agent ?? agent];
     setReply({ author: author(message), text: message.text, agents });
@@ -1191,7 +1252,7 @@ export default function ChatStage(p: Props) {
     updateCommands(field.value, field.selectionStart, { isDelete });
   }
   function chooseMention(id: string) {
-    const name = mentionName(id);
+    const name = id.startsWith("@") ? id.slice(1) : mentionName(id);
     const field = input.current;
     const next = insertMention(text, field?.selectionStart ?? text.length, field?.selectionEnd ?? text.length, name);
     dismissedMentionRef.current = null;
@@ -1262,6 +1323,9 @@ export default function ChatStage(p: Props) {
         {!hasMessages && <div className="conversation-welcome"><div className={`welcome-mark ${group ? "group-mark" : ""}`}>{group ? <Icon name="group" size={37} /> : <Icon name="spark" size={37} />}</div><h2>{p.isDraft || p.session ? "一个需求，一段新对话" : group ? "围绕一个目标，一起讨论。" : "今天，想一起完成什么？"}</h2><p>{p.isDraft ? "直接输入你的需求，发送首条消息后将自动创建并命名会话。" : p.session ? p.session.archived ? "这个会话已归档，恢复后可继续讨论。" : "告诉成员这次要完成什么。这个会话从空上下文开始。" : group ? `直接发消息，由当前对话者 ${agentName(agent)} 回答；@ 谁就只交给谁。` : `讨论一个想法，写一段代码，或把手头的事情交给 ${agentName(agent)}。`}</p><div className="prompt-suggestions">{(group ? ["一起梳理这个需求", "帮我检查一下方案"] : ["帮我理清一个想法", "一起开始一个新任务", "帮我检查一段代码"]).map(prompt => <button disabled={!!p.session?.archived} key={prompt} onClick={() => { setText(prompt); input.current?.focus(); }}>{prompt}<Icon name="right" size={14} /></button>)}</div></div>}
         {visibleMessages.map(message => {
           const isUser = message.role === "user";
+          if (message.role === "system") {
+            return <div key={message.id} className="system-message" data-turn-id={message.id}><span />{message.text}<span /></div>;
+          }
           if (isDelegationReceipt(message)) {
             return (
               <div
@@ -1284,9 +1348,11 @@ export default function ChatStage(p: Props) {
             : [];
           const showAssistantAvatar = !isUser && !!group;
           const isSingleChat = !group;
-          const bodyNode = message.text ? (
+          const remoteUser = parseRemoteUserMessage(message, !isSingleChat);
+          const displayText = remoteUser.text.trimEnd();
+          const bodyNode = displayText ? (
             <MessageBody
-              text={message.text.trimEnd()}
+              text={displayText}
               members={members}
               plainUser={isUser}
               hideDispatch={isSingleChat && attachedTasks.length > 0}
@@ -1310,16 +1376,21 @@ export default function ChatStage(p: Props) {
             <div key={message.id} className={`message-group-block${flashingTurnId === message.id ? " is-turn-flash" : ""}`} data-turn-id={isUser ? message.id : undefined}>
               <article className={`message-row ${isUser ? "outgoing" : "incoming"}${isSingleChat ? " is-minimal" : ""}`}>
                 {showAssistantAvatar && <Avatar agent={message.agent ?? agent} />}
-                <div className="message-content">
+                <div className={`message-content${remoteUser.sender ? " has-remote-sender" : ""}`}>
                   {!isSingleChat && !isUser && (
                     <div className="message-meta">
-                      <strong>{author(message)}</strong>
+                      <strong>{messageCardName(message)}</strong>
                       <time>{clock(message.created_at)}</time>
                       {actionButtons}
                     </div>
                   )}
+                  {remoteUser.sender && (
+                    <div className="message-meta is-remote-sender">
+                      <strong title={remoteUser.sender}>{remoteUser.sender}</strong>
+                    </div>
+                  )}
                   {!isUser && <TaskActivity block={message} />}
-                  {bodyNode && (isUser ? <CollapsibleUserBubble text={message.text.trimEnd()}>{bodyNode}</CollapsibleUserBubble> : <div className="message-bubble">{bodyNode}</div>)}
+                  {bodyNode && (isUser ? <CollapsibleUserBubble text={displayText}>{bodyNode}</CollapsibleUserBubble> : <div className="message-bubble">{bodyNode}</div>)}
                   {!isUser && message.turnDiff && <TurnDiffCard summary={message.turnDiff} active={panel === "diff" && diffTurnId === message.id} activeFile={panel === "diff" && diffTurnId === message.id ? diffFile : null} onViewDiff={filePath => openTurnDiff(message.id, filePath)} onNotify={notify} onReverted={() => setDiffRefresh(v => v + 1)} />}
                   {isUser && message.id === cancelledUserMessageId && (
                     <div className="message-retract-note" role="status">
@@ -1457,7 +1528,7 @@ export default function ChatStage(p: Props) {
             <div className="menu-caption">{agentName(agent)} · 技能 {skillsLoading ? "" : `(${skills.length})`}</div>
             {skillsLoading ? <p role="status">正在读取本地和运行时技能…</p> : skillsError ? <p role="alert">{skillsError}</p> : !skillItems.length ? <p role="status">{desktop ? "没有匹配的技能。请检查搜索词或当前 Agent 的技能配置。" : "请在桌面版中读取本地技能。"}</p> : skillItems.map((skill, index) => <button type="button" role="option" id={`skill-option-${index}`} aria-selected={index === Math.min(skillIndex, skillItems.length - 1)} key={skill.name} disabled={composingBlocked} onMouseDown={event => event.preventDefault()} onClick={() => chooseSkill(skill)}><strong>/{skill.name}<small className="skill-source">{skill.source}</small></strong><span>{skill.description || "本地技能"}</span></button>)}
           </div>}
-          {mentionsOpen && <div className="mention-menu" id="mention-menu" role="listbox" aria-label="选择要 @ 的成员" ref={mentionMenuRef}><div className="menu-caption">选择要 @ 的成员</div>{mentionItems.map((id, index) => <button type="button" role="option" id={`mention-option-${index}`} aria-selected={index === activeMentionIndex} key={id} disabled={composingBlocked} onMouseEnter={() => setMentionIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => chooseMention(id)}><Avatar agent={id} small /><span>{agentName(id)}<small>{providerKind(id)} · {id.slice(0, 8)}</small></span>{target === id && <Icon name="check" size={16} />}</button>)}</div>}
+          {mentionsOpen && <div className="mention-menu" id="mention-menu" role="listbox" aria-label="选择要 @ 的成员" ref={mentionMenuRef}><div className="menu-caption">选择要 @ 的成员</div>{mentionItems.map((id, index) => <button type="button" role="option" id={`mention-option-${index}`} aria-selected={index === activeMentionIndex} key={id} disabled={composingBlocked} onMouseEnter={() => setMentionIndex(index)} onMouseDown={event => event.preventDefault()} onClick={() => chooseMention(id)}><Avatar agent={id} small /><span>{agentName(id)}<small>{providerKind(id)} · {id.slice(0, 8)}</small></span>{target === id && <Icon name="check" size={16} />}</button>)}{remoteItems.map((peer, index) => { const position = mentionItems.length + index; return <button type="button" role="option" id={`mention-option-${position}`} aria-selected={position === activeMentionIndex} key={peer.address} disabled={composingBlocked} onMouseEnter={() => setMentionIndex(position)} onMouseDown={event => event.preventDefault()} onClick={() => chooseMention(peer.address)}><Avatar agent={peer.provider_kind} small /><span>{peer.address}<small>{peer.user_display_name || peer.handle} 的 {peer.agent_display_name}</small></span></button>; })}</div>}
           {(boundWikiSourceIds.length > 0 || wikiRefs.length > 0) && (
             <div className="composer-wiki-chips">
               {boundWikiSourceIds.map(sid => (
@@ -1569,12 +1640,12 @@ export default function ChatStage(p: Props) {
               }
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 event.preventDefault();
-                setMentionIndex(index => (index + (event.key === "ArrowDown" ? 1 : -1) + mentionItems.length) % mentionItems.length);
+                setMentionIndex(index => (index + (event.key === "ArrowDown" ? 1 : -1) + mentionChoices.length) % mentionChoices.length);
                 return;
               }
               if ((event.key === "Enter" && !event.shiftKey) || event.key === "Tab") {
                 event.preventDefault();
-                chooseMention(mentionItems[activeMentionIndex]);
+                chooseMention(mentionChoices[activeMentionIndex]);
                 return;
               }
             }
@@ -1589,7 +1660,8 @@ export default function ChatStage(p: Props) {
             }
           }} />
           </div>
-          <div className="composer-toolbar"><div className="composer-tools"><input className="sr-only" type="file" ref={fileInput} multiple onChange={attach} tabIndex={-1} aria-label="添加图片或文件" /><button className="icon-button" type="button" title="添加图片或文件（单文件不超过 10 MB，支持粘贴和拖拽）" aria-label="添加图片或文件" disabled={composingBlocked || !!editingQueueId} onClick={() => fileInput.current?.click()}><Icon name="attach" size={20} /></button><div className="mention-control" ref={mentionControlRef}><button className={`icon-button ${mentionsOpen ? "selected" : ""}`} type="button" aria-label="指定 Agent" disabled={composingBlocked || !!editingQueueId} onClick={() => { dismissedMentionRef.current = null; setMentionQuery(""); setMentionIndex(0); setMentions(!mentions); }}><Icon name="at" size={19} /></button></div>{desktop && <WikiPickerPopover conversationId={wikiConversationId} isGroup={!!group} isProject={!!scope.projectId} disabled={composingBlocked || !!editingQueueId} sources={wikiSources} explicitBinding={explicitWikiBinding} defaultPrivateSourceId={defaultPrivateWikiSourceId} effectiveSourceIds={boundWikiSourceIds} selectedRefs={wikiRefs} onOpen={() => setWikiRefreshTick(t => t + 1)} onSaveBinding={saveWikiBinding} onToggleRef={toggleWikiRef} onClearRefs={() => setWikiRefs([])} />}<span className="toolbar-divider" /><span className="composer-execution-controls">{scope.projectId && !group && <ProjectAgentPicker agent={agent} disabled={busy || taskControllable || !!p.session?.archived} onAgent={onAgent} onSettings={onSettings} />}<ModelConfigPopover agent={agent} members={members} isGroup={!!group} probe={probe} connecting={connecting} model={model} reasoningEffort={p.reasoningEffort} serviceTier={p.codexServiceTier} disabled={agentUnavailable || !!p.session?.archived} busy={busy || taskControllable} onAgent={p.onAgent} onModel={onModel} onReasoningEffort={p.onReasoningEffort} onServiceTier={p.onServiceTier} onConnect={onConnect} canSaveAsDefault={p.canSaveAsDefault} defaultScopeLabel={p.defaultScopeLabel} onSaveAsDefault={p.onSaveAsDefault} /></span><ContextMeter agent={agent} members={members} isGroup={!!group} model={model} contextUsage={snapshot.context_usage} compactingAgent={snapshot.compacting_agent} compacting={compactingContext} onCompact={() => void handleCompactContext()} /></div><div className="composer-submit">{!probe && !agentUnavailable && <button type="button" className="connect-link" onClick={onConnect} disabled={connecting}>{connecting ? "连接中…" : `连接 ${agentName(agent)}`}</button>}{(busy || taskControllable) && <button className="send-button stop-button" type="button" aria-label="停止任务" title="停止当前任务" disabled={acting || sending || (taskControllable ? task?.status === "cancelling" : ["cancel_requested", "stopping"].includes(snapshot.session?.status ?? ""))} onClick={() => taskControllable && task ? action("group_task_control", { taskId: task.id, action: "cancel" }) : action("agent_cancel", { agent: executingAgent })}><Icon name="stop" size={18} /></button>}<button className={`send-button ${!group && (editingQueueId || busy) ? "queue-button" : ""}`} type="submit" aria-label={!group && editingQueueId ? "保存排队消息" : !group && busy ? "加入排队" : "发送消息"} title={!desktop ? "请在桌面版中发送" : !group && editingQueueId ? "保存排队消息 (Enter)" : group && busy ? "发送插话，各成员在自己的当前轮结束后处理" : !group && busy ? (canSteer ? "加入排队等待 (Enter 排队 · ⌘Enter 直接纠偏)" : "加入排队等待，当前轮完成后自动发送") : "发送消息"} disabled={composingBlocked || !ready || (!text.trim() && !files.length) || !desktop}><Icon name={!group && editingQueueId ? "check" : !group && busy ? "queue" : "send"} size={19} /></button></div></div>
+          {remoteAddresses.length > 0 && <RemoteRecipients addresses={remoteAddresses} peers={remotePeers} choices={remoteModeChoices} onChoose={(address, mode) => setRemoteModeChoices(current => ({ ...current, [address]: mode }))} />}
+          <div className="composer-toolbar"><div className="composer-tools"><input className="sr-only" type="file" ref={fileInput} multiple onChange={attach} tabIndex={-1} aria-label="添加图片或文件" /><button className="icon-button" type="button" title="添加图片或文件（单文件不超过 10 MB，支持粘贴和拖拽）" aria-label="添加图片或文件" disabled={composingBlocked || !!editingQueueId} onClick={() => fileInput.current?.click()}><Icon name="attach" size={20} /></button><div className="mention-control" ref={mentionControlRef}><button className={`icon-button ${mentionsOpen ? "selected" : ""}`} type="button" aria-label="指定 Agent" disabled={composingBlocked || !!editingQueueId} onClick={() => { dismissedMentionRef.current = null; setMentionQuery(""); setMentionIndex(0); setMentions(!mentions); }}><Icon name="at" size={19} /></button></div>{desktop && <WikiPickerPopover conversationId={wikiConversationId} isGroup={!!group} isProject={!!scope.projectId} disabled={composingBlocked || !!editingQueueId} sources={wikiSources} explicitBinding={explicitWikiBinding} defaultPrivateSourceId={defaultPrivateWikiSourceId} effectiveSourceIds={boundWikiSourceIds} selectedRefs={wikiRefs} onOpen={() => setWikiRefreshTick(t => t + 1)} onSaveBinding={saveWikiBinding} onToggleRef={toggleWikiRef} onClearRefs={() => setWikiRefs([])} />}<span className="toolbar-divider" /><span className="composer-execution-controls">{scope.projectId && !group && <ProjectAgentPicker agent={agent} disabled={busy || taskControllable || !!p.session?.archived} onAgent={onAgent} onSettings={onSettings} />}<ModelConfigPopover agent={agent} members={members} isGroup={!!group} probe={probe} connecting={connecting} model={model} reasoningEffort={p.reasoningEffort} serviceTier={p.codexServiceTier} disabled={agentUnavailable || !!p.session?.archived} busy={busy || taskControllable} onAgent={p.onAgent} onModel={onModel} onReasoningEffort={p.onReasoningEffort} onServiceTier={p.onServiceTier} onConnect={onConnect} canSaveAsDefault={p.canSaveAsDefault} defaultScopeLabel={p.defaultScopeLabel} onSaveAsDefault={p.onSaveAsDefault} /></span><ContextMeter agent={agent} members={members} isGroup={!!group} model={model} modelDisplay={model ? modelLabel(probe?.models.find(m => m.model === model)) : ""} contextUsage={snapshot.context_usage} compactingAgent={snapshot.compacting_agent} compacting={compactingContext} onCompact={() => void handleCompactContext()} /></div><div className="composer-submit">{!probe && !agentUnavailable && <button type="button" className="connect-link" onClick={onConnect} disabled={connecting}>{connecting ? "连接中…" : `连接 ${agentName(agent)}`}</button>}{(busy || taskControllable) && <button className="send-button stop-button" type="button" aria-label="停止任务" title="停止当前任务" disabled={acting || sending || (taskControllable ? task?.status === "cancelling" : ["cancel_requested", "stopping"].includes(snapshot.session?.status ?? ""))} onClick={() => taskControllable && task ? action("group_task_control", { taskId: task.id, action: "cancel" }) : action("agent_cancel", { agent: executingAgent })}><Icon name="stop" size={18} /></button>}<button className={`send-button ${!group && (editingQueueId || busy) ? "queue-button" : ""}`} type="submit" aria-label={!group && editingQueueId ? "保存排队消息" : !group && busy ? "加入排队" : "发送消息"} title={!desktop ? "请在桌面版中发送" : !group && editingQueueId ? "保存排队消息 (Enter)" : group && busy ? "发送插话，各成员在自己的当前轮结束后处理" : !group && busy ? (canSteer ? "加入排队等待 (Enter 排队 · ⌘Enter 直接纠偏)" : "加入排队等待，当前轮完成后自动发送") : "发送消息"} disabled={composingBlocked || !ready || (!text.trim() && !files.length) || !desktop}><Icon name={!group && editingQueueId ? "check" : !group && busy ? "queue" : "send"} size={19} /></button></div></div>
         </form><div className="composer-footer"><span>{p.session ? "本会话独立上下文" : group ? `发送给 ${recipients.map(id => agentName(id)).join("、")}${recipients.length > 1 ? " · 协调分工" : " · 单独处理"}` : "私聊记录独立保存"}</span><span>{!group && busy ? (<>Enter 排队{canSteer && <><span className="keyboard-separator">·</span>⌘Enter 直接纠偏</>} {queuedMessages.length > 0 && <><span className="keyboard-separator">·</span>⌥↑ 编辑排队</>}</>) : (<>Enter 发送<span className="keyboard-separator">·</span>Shift + Enter 换行</>)}</span></div>
       </div>
     </div>{archiveTarget && <WikiArchiveDialog initialTitle={archiveTarget.title} initialContent={archiveTarget.content} defaultSourceId={boundWikiSourceIds[0] ?? null} sourceConversation={title} onArchived={res => { setArchiveTarget(null); notify(`已沉淀到知识库：${res.rel_path}${res.rescan_triggered ? "（已通知 LLM Wiki 重扫）" : ""}`); }} onClose={() => setArchiveTarget(null)} />}{panel === "diff" ? (
@@ -1621,7 +1693,7 @@ export default function ChatStage(p: Props) {
     ) : panel && <aside className="detail-panel" aria-label={panel === "members" ? "聊天成员" : "运行状态"}>
       <div className="panel-heading"><h2>{panel === "members" ? "聊天成员" : "运行状态"}</h2><button className="icon-button" aria-label="关闭详情" onClick={() => setPanel(null)}><Icon name="close" size={17} /></button></div>
       {panel === "members" ? group ? <>
-        <GroupMembers group={group} onUpdated={updated => { p.onGroupUpdated?.(updated); notify("群成员已更新"); }} onSettings={onInvite} />
+        <GroupMembers group={group} onUpdated={updated => { p.onGroupUpdated?.(updated); notify("群成员已更新"); }} onSettings={onInvite} localPresence={localPresence} />
         <div className="panel-subsection relay-members-section">
           {relayStatus ? (
             <>
@@ -1630,15 +1702,12 @@ export default function ChatStage(p: Props) {
               </p>
               {relayStatus.peers.length > 0 ? (
                 relayStatus.peers.map(peer => {
-                  const avail = RELAY_AVAILABILITY_MAP[peer.availability] ?? {
-                    label: peer.availability,
-                    ready: false,
-                  };
+                  const presence = resolvePeerPresence(peer);
                   return (
                     <div className="person-row" key={peer.address}>
                       <Avatar agent={peer.provider_kind} small label={peer.agent_display_name} />
                       <div>
-                        <strong>{peer.address}</strong>
+                        <strong>{cardName(peer.address)}</strong>
                         <small>
                           {`${peer.user_display_name} · ${peer.agent_display_name}`}
                           {peer.model_hint ? ` · ${peer.model_hint}` : ""}
@@ -1652,16 +1721,16 @@ export default function ChatStage(p: Props) {
                             ))}
                           </div>
                         )}
+                        <small className="presence-detail">{presence.detail}</small>
                       </div>
-                      <span className={`availability ${avail.ready ? "ready" : ""}`}>
-                        {avail.label}
-                      </span>
+                      <PresenceBadge presence={presence} />
                     </div>
                   );
                 })
               ) : (
                 <p className="panel-caption">房间内暂未挂载 @handle/agent 成员。</p>
               )}
+              <p className="panel-caption presence-legend">{PRESENCE_LEGEND}</p>
             </>
           ) : (
             <p className="panel-caption">本群尚未绑定独立 Relay 共享协作房间。</p>

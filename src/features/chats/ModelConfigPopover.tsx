@@ -2,6 +2,12 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import Avatar from "../../components/Avatar";
 import Icon from "../../components/Icon";
 import { agentName, type Model, type Probe } from "./api";
+import {
+  modelDisplayName,
+  modelLabel,
+  modelOptionDetail,
+  resolvedModelId,
+} from "./modelCatalog";
 import { effortLabels, selectedEffort } from "./reasoning";
 import { speedChoices } from "./speed";
 
@@ -76,7 +82,10 @@ export default function ModelConfigPopover({
     const q = query.trim().toLowerCase();
     if (!q) return models;
     return models.filter(
-      m => m.displayName.toLowerCase().includes(q) || m.model.toLowerCase().includes(q),
+      m =>
+        modelDisplayName(m).toLowerCase().includes(q) ||
+        m.model.toLowerCase().includes(q) ||
+        resolvedModelId(m).toLowerCase().includes(q),
     );
   }, [models, query]);
 
@@ -106,7 +115,11 @@ export default function ModelConfigPopover({
     if (!open) setQuery("");
   }, [open, showSearch]);
 
-  const triggerLabel = currentModel?.displayName ?? (connecting ? "正在连接…" : "选择模型");
+  const triggerLabel = currentModel
+    ? modelLabel(currentModel)
+    : connecting
+      ? "正在连接…"
+      : "选择模型";
   const showMemberTabs = isGroup && members.length > 1;
 
   return (
@@ -231,7 +244,7 @@ export default function ModelConfigPopover({
             <div className="mcp-model-list" role="listbox" aria-label="可用模型列表">
               {filteredModels.map(item => {
                 const selected = item.model === (currentModel?.model ?? model);
-                const showSubId = item.model !== item.displayName;
+                const detail = modelOptionDetail(item);
                 return (
                   <button
                     key={item.model}
@@ -244,10 +257,10 @@ export default function ModelConfigPopover({
                   >
                     <div className="mcp-model-option-text">
                       <span className="mcp-model-option-name">
-                        {item.displayName}
+                        {modelDisplayName(item)}
                         {item.isDefault && <span className="mcp-default-tag">推荐</span>}
                       </span>
-                      {showSubId && <small className="mcp-model-option-id">{item.model}</small>}
+                      {detail && <small className="mcp-model-option-id">{detail}</small>}
                     </div>
                     {selected && (
                       <span className="mcp-check">

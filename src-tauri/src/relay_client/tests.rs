@@ -89,7 +89,7 @@ fn migration_038_sets_schema_version_38_and_creates_relay_tables() {
     let version: u32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 39);
+    assert_eq!(version, 41);
 
     for table in [
         "relay_accounts",
@@ -130,7 +130,7 @@ fn migration_038_sets_schema_version_38_and_creates_relay_tables() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(after, 39);
+    assert_eq!(after, 41);
     assert!(std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
         .unwrap()
         .file_name()
@@ -518,8 +518,8 @@ async fn chat_broadcast_clean_slice_dispatch_secondary_guard_and_tributary_patch
         assert_eq!(doc_title, "任务大纲 v1");
         let idea_status: String = conn
             .query_row(
-                "SELECT status FROM group_ideas WHERE group_id = ?1 AND id = 'idea-river'",
-                [&alpha_bob.group_id],
+                "SELECT status FROM relay_room_ideas WHERE server_url = ?1 AND room_id = ?2 AND id = 'idea-river' AND deleted = 0",
+                rusqlite::params![&alpha_bob.server_url, &alpha_bob.room_id],
                 |r| r.get(0),
             )
             .unwrap();
@@ -2097,4 +2097,479 @@ async fn alice_antigravity_and_bob_trae_share_room_roster_and_complete_clean_sli
         updated_review.result_summary.as_deref(),
         Some("Antigravity 复核通过：对外签名保持一致。")
     );
+}
+
+#[tokio::test]
+async fn result_of_the_501st_envelope_is_backfilled_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let relay_path = temp.path().join("relay.sqlite");
+    let harness = MemoryRelayHarness::start(RelayStore::open(&relay_path).unwrap());
+    let server_url = "http://127.0.0.1:8787";
+    let alice_store = Store::open(temp.path().join("alice.sqlite")).unwrap();
+    let bob_store = Store::open(temp.path().join("bob.sqlite")).unwrap();
+    enable_claude_agent(&alice_store);
+    enable_claude_agent(&bob_store);
+    for (store, handle) in [(&alice_store, "alice"), (&bob_store, "bob")] {
+        register_with(
+            store,
+            &harness.transport,
+            server_url,
+            handle,
+            handle,
+            "StrongPass#2026",
+        )
+        .await
+        .unwrap();
+    }
+    let exposed = |name: &str| ExposedAgentSpec {
+        agent_id: "claude".into(),
+        display_name: name.into(),
+        provider_kind: "claude".into(),
+        model_hint: None,
+        capabilities: vec![CAP_DISCUSS.into()],
+        availability: "online".into(),
+    };
+    let alice_room = room_create_with(
+        &alice_store,
+        &harness.transport,
+        server_url,
+        "长期协作房间",
+        "collaboration",
+        None,
+        vec![exposed("Alice Claude")],
+        Some(&temp.path().join("alice_groups")),
+    )
+    .await
+    .unwrap();
+    let bob_room = room_join_with(
+        &bob_store,
+        &harness.transport,
+        server_url,
+        &alice_room.invite_code,
+        None,
+        vec![exposed("Bob Claude")],
+        Some(&temp.path().join("bob_groups")),
+    )
+    .await
+    .unwrap();
+
+    rusqlite::Connection::open(&relay_path)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO relay_envelopes(
+                id, room_id, from_handle, to_handle, to_agent, kind, mode, title,
+                context_slice_json, status, created_at
+             )
+             SELECT 'old-' || i, ?1, 'alice', 'bob', 'claude', 'task', 'discuss', 'old', '{}',
+                    'completed', '2000-01-01T00:00:00.000Z'
+             FROM n",
+            [&alice_room.room_id],
+        )
+        .unwrap();
+
+    let sent = dispatch_remote_envelope_with(
+        &alice_store,
+        &harness.transport,
+        RemoteDispatchInput {
+            group_id: alice_room.group_id.clone(),
+            to_handle: "bob".into(),
+            to_agent: "claude".into(),
+            kind: "task".into(),
+            mode: "discuss".into(),
+            title: "第 501 条".into(),
+            instruction: "给出结论".into(),
+            from_agent: None,
+            reply_to_envelope_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    alice_store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_remote_dispatches(
+                id, conversation_id, message_id, source_agent, target_address, mode, instruction,
+                server_url, room_id, from_handle, envelope_id, status
+             ) VALUES('d-1', ?1, 'm-1', 'user', '@bob/claude', 'discuss', '给出结论',
+                ?2, ?3, 'alice', ?4, 'sent')",
+            [
+                &alice_room.group_id,
+                &alice_room.server_url,
+                &alice_room.room_id,
+                &sent.id,
+            ],
+        )
+        .unwrap();
+
+    let claimed =
+        claim_and_validate_envelopes_with(&bob_store, &harness.transport, &bob_room.group_id)
+            .await
+            .unwrap();
+    assert_eq!(claimed.len(), 1);
+    complete_claimed_envelope_with(
+        &bob_store,
+        &harness.transport,
+        &bob_room.group_id,
+        &claimed[0],
+        "completed",
+        "远端结论",
+        None,
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        let list = envelope_list_with(&alice_store, &harness.transport, &alice_room.group_id)
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 500);
+        assert!(list.iter().all(|envelope| envelope.id != sent.id));
+    }
+    let conn = alice_store.connect().unwrap();
+    let (status, result): (String, String) = conn
+        .query_row(
+            "SELECT status, result FROM group_remote_dispatches WHERE id = 'd-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((status.as_str(), result.as_str()), ("completed", "远端结论"));
+    let notes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM codex_messages WHERE item_id = 'remote-dispatch:d-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(notes, 1);
+    let run: String = conn
+        .query_row(
+            "SELECT status FROM subagent_runs WHERE envelope_id = ?1",
+            [&sent.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(run, "completed");
+}
+
+#[tokio::test]
+async fn message_query_transport_reads_room_events_and_classifies_revocation_old_relay_and_offline() {
+    use super::{query_relay_messages_with, relay_query_binding, RelayQueryError};
+    use crate::message_query::{MessageQueryRequest, RelayMessageQueryRequest};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("relay.sqlite");
+    let relay_store = RelayStore::open(&db_path).unwrap();
+    let harness = MemoryRelayHarness::start(relay_store);
+    let server_url = "http://127.0.0.1:8787/";
+
+    let alice_store = Store::open(temp.path().join("alice.sqlite")).unwrap();
+    let bob_store = Store::open(temp.path().join("bob.sqlite")).unwrap();
+    let alice_acc = register_with(
+        &alice_store,
+        &harness.transport,
+        server_url,
+        "alice",
+        "Alice",
+        "alice-pass-123",
+    )
+    .await
+    .unwrap();
+    let bob_acc = register_with(
+        &bob_store,
+        &harness.transport,
+        server_url,
+        "bob",
+        "Bob",
+        "bob-pass-456",
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice_acc.handle, "alice");
+    let alice_groups = temp.path().join("alice_groups");
+    let bob_groups = temp.path().join("bob_groups");
+    let alice_group = alice_store
+        .create_group_in("alice-query", vec!["codex".into()], None, &alice_groups)
+        .unwrap();
+    let bob_group = bob_store
+        .create_group_in("bob-query", vec!["codex".into()], None, &bob_groups)
+        .unwrap();
+    let exposed = || {
+        vec![ExposedAgentSpec {
+            agent_id: "codex".into(),
+            display_name: "Codex".into(),
+            provider_kind: "codex".into(),
+            model_hint: None,
+            capabilities: vec![CAP_DISCUSS.into(), CAP_READ_CODE.into()],
+            availability: "online".into(),
+        }]
+    };
+    let alice_room = room_create_with(
+        &alice_store,
+        &harness.transport,
+        server_url,
+        "查询房间",
+        "collaboration",
+        Some(&alice_group.id),
+        exposed(),
+        Some(&alice_groups),
+    )
+    .await
+    .unwrap();
+    let bob_room = room_join_with(
+        &bob_store,
+        &harness.transport,
+        server_url,
+        &alice_room.invite_code,
+        Some(&bob_group.id),
+        exposed(),
+        Some(&bob_groups),
+    )
+    .await
+    .unwrap();
+
+    let (_, bob_token) = require_active_account(&bob_store, "http://127.0.0.1:8787").unwrap();
+    harness
+        .transport
+        .publish_room_event(
+            server_url,
+            &bob_token,
+            &bob_room.room_id,
+            &PublishEventRequest {
+                event_type: "chat_message".into(),
+                client_event_id: Some("bob-msg-1".into()),
+                payload: json!({ "role": "assistant", "agent": "codex", "text": "短词定价测试消息" }),
+            },
+        )
+        .await
+        .unwrap();
+
+    let alice_binding = relay_query_binding(&alice_store, &alice_group.id)
+        .unwrap()
+        .expect("alice group is bound to relay");
+    let found = query_relay_messages_with(
+        &harness.transport,
+        &alice_binding,
+        &MessageQueryRequest::Search {
+            query: "定价".into(),
+            after: None,
+            limit: Some(5),
+            member: None,
+            since: None,
+            until: None,
+        },
+        10,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.source, "relay");
+    assert_eq!(found.items.len(), 1);
+    assert!(found.items[0].text.contains("定价"));
+    assert_eq!(found.items[0].sender, "@bob/codex");
+    assert_eq!(found.items[0].relay_seq, Some(1));
+    assert_eq!(
+        found.items[0].id,
+        format!("remote:{}:1", bob_room.room_id)
+    );
+
+    let listed = query_relay_messages_with(
+        &harness.transport,
+        &alice_binding,
+        &MessageQueryRequest::List {
+            after: None,
+            limit: None,
+            member: None,
+            since: None,
+            until: None,
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    assert!(listed.items.is_empty());
+
+    // Revoked membership must surface as an auth stop, never as a degraded result.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "DELETE FROM relay_room_members WHERE room_id=?1 AND user_id=?2",
+            rusqlite::params![&bob_room.room_id, &bob_acc.user_id],
+        )
+        .unwrap();
+    }
+    let bob_binding = relay_query_binding(&bob_store, &bob_group.id)
+        .unwrap()
+        .expect("bob group is bound to relay");
+    let revoked = query_relay_messages_with(
+        &harness.transport,
+        &bob_binding,
+        &MessageQueryRequest::List {
+            after: None,
+            limit: None,
+            member: None,
+            since: None,
+            until: None,
+        },
+        10,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(revoked, RelayQueryError::Auth(_)), "{revoked:?}");
+
+    // An older Relay server answering 404 on the new endpoint is reported as unsupported.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = b"{\"error\":\"not found\",\"code\":\"not_found\"}";
+            let head = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    let production = RelayTransport::production().unwrap();
+    let wire = RelayMessageQueryRequest {
+        query: MessageQueryRequest::List {
+            after: None,
+            limit: None,
+            member: None,
+            since: None,
+            until: None,
+        },
+        before_seq: None,
+    };
+    let old_relay = production
+        .query_room_messages(&format!("http://{addr}/"), "token", "room-1", &wire)
+        .await
+        .unwrap_err();
+    assert!(matches!(old_relay, RelayQueryError::Unsupported(_)), "{old_relay:?}");
+    let _ = server.join();
+
+    // Connection failures are classified as offline so the host may use local cache.
+    let offline = production
+        .query_room_messages("http://127.0.0.1:1/", "token", "room-1", &wire)
+        .await
+        .unwrap_err();
+    assert!(matches!(offline, RelayQueryError::Offline(_)), "{offline:?}");
+}
+
+#[tokio::test]
+async fn presence_heartbeat_is_throttled_reports_local_health_and_never_reuses_cached_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let relay_store = RelayStore::open(temp.path().join("relay-presence.sqlite")).unwrap();
+    let harness = MemoryRelayHarness::start(relay_store);
+    let server_url = "http://127.0.0.1:8787/";
+
+    let alice_store = Store::open(temp.path().join("alice.sqlite")).unwrap();
+    let bob_store = Store::open(temp.path().join("bob.sqlite")).unwrap();
+    enable_claude_agent(&alice_store);
+    enable_claude_agent(&bob_store);
+
+    // Give both local agents a real executable file so lightweight health sees them as online.
+    let executable = temp.path().join("fake-claude");
+    std::fs::write(&executable, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let executable_str = executable.to_string_lossy().into_owned();
+    for store in [&alice_store, &bob_store] {
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE agents SET executable_path = ?1 WHERE id = 'claude'",
+                [&executable_str],
+            )
+            .unwrap();
+    }
+
+    let _ = register_with(&alice_store, &harness.transport, server_url, "alice", "Alice", "alice-pass-123").await.unwrap();
+    let _ = register_with(&bob_store, &harness.transport, server_url, "bob", "Bob", "bob-pass-456").await.unwrap();
+
+    let alice_groups = temp.path().join("alice_groups");
+    let spec = ExposedAgentSpec {
+        agent_id: "claude".into(),
+        display_name: "Alice Claude".into(),
+        provider_kind: "claude".into(),
+        model_hint: None,
+        capabilities: vec![CAP_DISCUSS.into()],
+        availability: "online".into(),
+    };
+    let created = room_create_with(
+        &alice_store,
+        &harness.transport,
+        server_url,
+        "Presence Room",
+        "collaboration",
+        None,
+        vec![spec.clone()],
+        Some(&alice_groups),
+    )
+    .await
+    .unwrap();
+
+    // Bob joins the same room and exposes his own claude agent.
+    // Alice heartbeats: her local agent is reachable, so the roster shows online for Bob once he reads it.
+    super::report_group_presence(&alice_store, &harness.transport, &created.group_id, false).await;
+
+    let reader_store = Store::open(temp.path().join("reader.sqlite")).unwrap();
+    enable_claude_agent(&reader_store);
+    let _ = register_with(&reader_store, &harness.transport, server_url, "carol", "Carol", "carol-pass-111").await.unwrap();
+    let joined = room_join_with(
+        &reader_store,
+        &harness.transport,
+        server_url,
+        &created.invite_code,
+        None,
+        vec![spec.clone()],
+        Some(&temp.path().join("carol_groups")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined.room_id, created.room_id);
+
+    let status = group_status_with(&reader_store, &harness.transport, &joined.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_peer = status.peers.iter().find(|p| p.handle == "alice").unwrap();
+    assert_eq!(alice_peer.presence.as_ref().map(|p| p.status.as_str()), Some("online"));
+
+    // Offline local state changes the fingerprint, bypassing the throttle and reporting immediately.
+    alice_store
+        .connect()
+        .unwrap()
+        .execute("UPDATE agents SET enabled = 0 WHERE id = 'claude'", [])
+        .unwrap();
+    super::report_group_presence(&alice_store, &harness.transport, &created.group_id, false).await;
+    let status = group_status_with(&reader_store, &harness.transport, &joined.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_peer = status.peers.iter().find(|p| p.handle == "alice").unwrap();
+    assert_eq!(alice_peer.presence.as_ref().map(|p| p.status.as_str()), Some("offline"));
+
+    // Cached roster rows never claim presence: an old client or cache fallback reads unknown.
+    let cached_peers: Vec<crate::relay_protocol::RoomPeerAgent> = super::store::load_group_status(&reader_store, &joined.group_id)
+        .unwrap()
+        .unwrap()
+        .peers;
+    assert!(cached_peers.iter().all(|p| p.presence.is_none()));
+
+    // Carol's own agent has never heartbeated, so dynamic presence is unknown even though availability says online.
+    let carol_peer = status.peers.iter().find(|p| p.handle == "carol").unwrap();
+    assert_eq!(carol_peer.availability, "online");
+    assert!(carol_peer.presence.is_none());
 }

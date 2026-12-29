@@ -11,6 +11,7 @@ import {
   type SessionOverrides,
 } from "./modelDefaults";
 import { selectedEffort } from "./reasoning";
+import { modelLabel } from "./modelCatalog";
 import { selectedSpeed } from "./speed";
 
 type Props = Pick<
@@ -182,7 +183,7 @@ export default function ConnectedChat(p: Props) {
         reasoningEffort: efforts[agent] || null,
         serviceTier: tiers[agent] && tiers[agent] !== "default" ? tiers[agent] : null,
       });
-      const label = currentModelObj?.displayName ?? current;
+      const label = modelLabel(currentModelObj) || current;
       p.notify(`已将 ${agentName(agent)} 的${defaultScopeLabel}设为 ${label}`);
     } catch (cause) {
       setError(`保存默认配置失败：${String(cause)}`);

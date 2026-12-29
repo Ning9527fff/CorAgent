@@ -23,6 +23,8 @@ pub struct RelayAccountView {
 /// Shared room binding and cached peer roster associated with a local group.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SharedGroupStatus {
+    #[serde(default)]
+    pub my_handle: String,
     pub group_id: String,
     pub server_url: String,
     pub room_id: String,
@@ -362,7 +364,11 @@ pub(super) fn persist_room_binding(
         )
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    let my_handle = require_active_account(store, server_url)
+        .map(|(handle, _)| handle)
+        .unwrap_or_default();
     Ok(SharedGroupStatus {
+        my_handle,
         group_id: group_id.to_owned(),
         server_url: server_url.to_owned(),
         room_id: room_id.to_owned(),
@@ -527,6 +533,8 @@ pub(super) fn load_group_status(
                 model_hint: r.get(6)?,
                 capabilities: serde_json::from_str(&caps_raw).unwrap_or_default(),
                 availability: r.get(8)?,
+                // Cached roster rows never carry live presence; stale cache must show unknown.
+                presence: None,
                 updated_at: r.get(9)?,
             })
         })
@@ -534,7 +542,12 @@ pub(super) fn load_group_status(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
+    let my_handle = require_active_account(store, &server_url)
+        .map(|(handle, _)| handle)
+        .unwrap_or_default();
+
     Ok(Some(SharedGroupStatus {
+        my_handle,
         group_id,
         server_url,
         room_id,
@@ -654,6 +667,7 @@ pub(super) fn upsert_shared_doc_in_tx(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn upsert_group_idea_in_tx(
     tx: &rusqlite::Transaction<'_>,
     group_id: &str,
@@ -757,6 +771,35 @@ pub(super) fn record_outbound_subagent_run(
         )
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 本机在当前房间发出、尚未终结的信封 ID（群聊派发与看板派发，已去重）。
+pub(super) fn open_outbound_envelope_ids(
+    store: &Store,
+    group_id: &str,
+    server_url: &str,
+    room_id: &str,
+    my_handle: &str,
+) -> Result<Vec<String>, String> {
+    let conn = store.connect()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT envelope_id FROM group_remote_dispatches
+             WHERE server_url = ?2 AND room_id = ?3 AND from_handle = ?4
+               AND status IN ('sent', 'running') AND envelope_id IS NOT NULL
+             UNION
+             SELECT envelope_id FROM subagent_runs
+             WHERE group_id = ?1 AND id = 'remote-env-' || envelope_id
+               AND status IN ('queued', 'running')",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![group_id, server_url, room_id, my_handle], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 pub(super) fn upsert_inbound_subagent_run(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::relay_client::RoomDirectory;
 
 pub(super) fn message_recipients_with(
     store: &Store,
@@ -37,7 +38,7 @@ pub(super) fn last_user_recipients(
     let previous: Option<(String, String)> = connection
         .query_row(
             "SELECT item_id, COALESCE(agent,'') FROM codex_messages
-             WHERE conversation_id=?1 AND role='user'
+             WHERE conversation_id=?1 AND role='user' AND COALESCE(agent,'') NOT LIKE '@%'
              ORDER BY sequence DESC LIMIT 1",
             [group],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -111,8 +112,58 @@ pub(super) fn message_recipients(text: &str, members: &[String], default_target:
     }
 }
 
+#[cfg(test)]
 pub(super) fn mentions_with(text: &str, targets: &[(String, String)]) -> Vec<String> {
-    let mut result = Vec::new();
+    scan_mentions(text, targets, None).local
+}
+
+/// 一条消息里的收件人：本机成员、远端地址和指向房间但无法投递的地址。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Mentions {
+    pub local: Vec<String>,
+    pub remote: Vec<String>,
+    pub invalid: Vec<String>,
+}
+
+/// 把 `@handle/agent` 当作整体识别；返回地址长度与归类，不属于房间地址时返回 `None`。
+fn room_address<'a>(
+    rest: &'a str,
+    targets: &[(String, String)],
+    room: &RoomDirectory,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let body = &rest[1..];
+    let handle_end = body.find(|c| !is_word(c))?;
+    let after = body[handle_end..].strip_prefix('/')?;
+    let agent_end = after.find(|c| !is_word(c)).unwrap_or(after.len());
+    if handle_end == 0 || agent_end == 0 || after[agent_end..].starts_with('/') {
+        return None;
+    }
+    let handle = &body[..handle_end];
+    let agent = &after[..agent_end];
+    let known_handle = handle.eq_ignore_ascii_case(&room.my_handle)
+        || room
+            .peers
+            .iter()
+            .any(|p| p.handle.eq_ignore_ascii_case(handle));
+    let looks_like_agent = targets.iter().any(|(_, id)| id.eq_ignore_ascii_case(agent))
+        || room
+            .peers
+            .iter()
+            .any(|p| p.agent_id.eq_ignore_ascii_case(agent));
+    let is_local_label = targets
+        .iter()
+        .any(|(label, _)| label[1..].eq_ignore_ascii_case(handle));
+    (known_handle || (looks_like_agent && !is_local_label))
+        .then(|| (&rest[..handle_end + agent_end + 2], handle, agent))
+}
+
+pub(super) fn scan_mentions(
+    text: &str,
+    targets: &[(String, String)],
+    room: Option<&RoomDirectory>,
+) -> Mentions {
+    let mut found = Mentions::default();
     let mut fence: Option<(u8, usize)> = None;
     let mut inline: Option<usize> = None;
     let mut quotes: Vec<char> = Vec::new();
@@ -189,6 +240,32 @@ pub(super) fn mentions_with(text: &str, targets: &[(String, String)]) -> Vec<Str
                 if !previous
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@' || c == '\\')
                 {
+                    if let Some((token, handle, agent)) =
+                        room.and_then(|room| room_address(rest, targets, room))
+                    {
+                        let room = room.expect("address implies room");
+                        if handle.eq_ignore_ascii_case(&room.my_handle) {
+                            // 指向自己账号的完整地址按本机成员处理。
+                            match targets.iter().find(|(_, id)| id.eq_ignore_ascii_case(agent)) {
+                                Some((_, id)) if !found.local.contains(id) => {
+                                    found.local.push(id.clone())
+                                }
+                                Some(_) => {}
+                                None => found.invalid.push(token[1..].to_owned()),
+                            }
+                        } else {
+                            let address = token.to_ascii_lowercase();
+                            match room.peers.iter().find(|p| p.address.eq_ignore_ascii_case(&address)) {
+                                Some(peer) if !found.remote.contains(&peer.address) => {
+                                    found.remote.push(peer.address.clone())
+                                }
+                                Some(_) => {}
+                                None => found.invalid.push(address),
+                            }
+                        }
+                        cursor += token.len();
+                        continue;
+                    }
                     for (name, target) in targets {
                         if rest
                             .get(..name.len())
@@ -197,9 +274,9 @@ pub(super) fn mentions_with(text: &str, targets: &[(String, String)]) -> Vec<Str
                                 .chars()
                                 .next()
                                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                            && !result.contains(target)
+                            && !found.local.contains(target)
                         {
-                            result.push(target.clone());
+                            found.local.push(target.clone());
                         }
                     }
                 }
@@ -207,5 +284,5 @@ pub(super) fn mentions_with(text: &str, targets: &[(String, String)]) -> Vec<Str
             cursor += rest.chars().next().map(char::len_utf8).unwrap_or(1);
         }
     }
-    result
+    found
 }

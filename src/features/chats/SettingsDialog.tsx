@@ -38,6 +38,7 @@ import {
 } from "./modelDefaults";
 import { effortLabels } from "./reasoning";
 import { speedChoices } from "./speed";
+import { modelLabel, modelOptionText } from "./modelCatalog";
 import WikiSettingsPanel from "../wiki/WikiSettingsPanel";
 import RelaySettingsPanel from "./RelaySettingsPanel";
 import {
@@ -699,7 +700,7 @@ export default function SettingsDialog({
                                 <option value="">
                                   跟随原厂推荐
                                   {providerDefaultModel
-                                    ? `（${providerDefaultModel.displayName}）`
+                                    ? `（${modelLabel(providerDefaultModel)}）`
                                     : ""}
                                 </option>
                                 {savedModel && !models.some(m => m.model === savedModel) && (
@@ -707,9 +708,7 @@ export default function SettingsDialog({
                                 )}
                                 {models.map(item => (
                                   <option key={item.model} value={item.model}>
-                                    {item.displayName}
-                                    {item.model !== item.displayName ? ` (${item.model})` : ""}
-                                    {item.isDefault ? " · 推荐" : ""}
+                                    {modelOptionText(item)}
                                   </option>
                                 ))}
                               </select>

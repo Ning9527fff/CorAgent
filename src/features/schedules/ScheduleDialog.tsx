@@ -3,6 +3,7 @@ import Avatar from "../../components/Avatar";
 import Dialog from "../../components/Dialog";
 import Icon from "../../components/Icon";
 import { type Agent, type Group, type Probe } from "../chats/api";
+import { modelDisplayName, modelOptionDetail } from "../chats/modelCatalog";
 import { type Project } from "../projects/api";
 import {
   saveSchedule,
@@ -239,10 +240,11 @@ export default function ScheduleDialog({
       },
     ];
     for (const m of availableModels) {
+      const detail = modelOptionDetail(m);
       base.push({
         value: m.model,
-        label: m.displayName || m.model,
-        subtitle: m.displayName && m.displayName !== m.model ? m.model : undefined,
+        label: modelDisplayName(m),
+        subtitle: detail || undefined,
         badge: m.isDefault ? "默认" : undefined,
       });
     }

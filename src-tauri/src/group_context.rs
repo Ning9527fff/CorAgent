@@ -6,58 +6,11 @@ const RECENT_BYTES: usize = 12_000;
 const INCREMENTAL_BYTES: usize = 10_000;
 const SUMMARY_BYTES: usize = 8_000;
 const RELATED_BYTES: usize = 6_000;
-const OMITTED_CONTROL_BLOCK: &str = "[历史结构化控制块已省略]";
 
-/// Strips closed or unclosed `agentcrew-*` fenced control blocks (such as
-/// `agentcrew-dispatch`, `agentcrew-contract`, `agentcrew-coder-result`,
-/// `agentcrew-review-result`) from historical message text so models do not
-/// mistake past dispatch payloads for active instructions (ADR 0011 section 3).
+/// Strips control blocks from history text; shared implementation lives in
+/// `message_query` so query results and prompt history sanitize identically.
 pub(crate) fn sanitize_history_text(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut active_fence: Option<(u8, usize)> = None;
-    let mut first_line = true;
-
-    for raw in text.lines() {
-        let trimmed = raw.trim_start();
-        match active_fence {
-            None => {
-                if let Some(marker @ (b'`' | b'~')) = trimmed.as_bytes().first().copied() {
-                    let width = trimmed.bytes().take_while(|&b| b == marker).count();
-                    if width >= 3 {
-                        let info = trimmed[width..].trim();
-                        if !(marker == b'`' && info.contains('`'))
-                            && info
-                                .to_ascii_lowercase()
-                                .starts_with("agentcrew-")
-                        {
-                            active_fence = Some((marker, width));
-                            if !first_line {
-                                output.push('\n');
-                            }
-                            first_line = false;
-                            output.push_str(OMITTED_CONTROL_BLOCK);
-                            continue;
-                        }
-                    }
-                }
-                if !first_line {
-                    output.push('\n');
-                }
-                first_line = false;
-                output.push_str(raw);
-            }
-            Some((open_marker, open_width)) => {
-                let is_closing = trimmed.as_bytes().first().copied() == Some(open_marker) && {
-                    let width = trimmed.bytes().take_while(|&b| b == open_marker).count();
-                    width >= open_width && trimmed[width..].trim().is_empty()
-                };
-                if is_closing {
-                    active_fence = None;
-                }
-            }
-        }
-    }
-    output
+    crate::message_query::sanitize_history_text(text)
 }
 
 /// Formats the speaker tag without conflating the target recipient column of a

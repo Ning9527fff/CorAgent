@@ -560,6 +560,19 @@ fn workspace_write_conflict_holder(
     if !current_is_write_task(store, current)? {
         return Ok(None);
     }
+    if let Some(agent) = crate::relay_client::remote_writer(root) {
+        return Ok(Some(agent));
+    }
+    running_writer(store, root, &current.id, &current.current_agent)
+}
+
+/// 工作区中除 `(task_id, agent)` 之外仍持有写锁的本机群聊成员。
+pub(crate) fn running_writer(
+    store: &Store,
+    root: &str,
+    task_id: &str,
+    agent: &str,
+) -> Result<Option<String>, String> {
     let connection = store.connect()?;
     let mut statement = connection
         .prepare(
@@ -573,7 +586,7 @@ fn workspace_write_conflict_holder(
         )
         .map_err(|e| e.to_string())?;
     let rows = statement
-        .query_map(params![root, current.id, current.current_agent], |r| {
+        .query_map(params![root, task_id, agent], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -870,6 +883,7 @@ fn change(store: &Store, task: &Task, status: &str, reason: &str) -> Result<(), 
     tx.execute("UPDATE group_tasks SET status=?2,error=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1", params![task.id,status,reason]).map_err(|e| e.to_string())?;
     if matches!(status, "cancelled" | "completed" | "cancelling") {
         tx.execute("UPDATE group_task_inputs SET status='cancelled' WHERE task_id=?1 AND status IN ('queued','selected')", [&task.id]).map_err(|e| e.to_string())?;
+        remote::cancel_for_task(&tx, &task.id)?;
     }
     note(&tx, &task.conversation_id, reason)?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -952,10 +966,15 @@ fn model_for(store: &Store, task: &str, agent: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 fn named_mentions(store: &Store, group: &str, text: &str) -> Result<Vec<String>, String> {
+    Ok(scanned_mentions(store, group, text)?.local)
+}
+
+fn scanned_mentions(store: &Store, group: &str, text: &str) -> Result<Mentions, String> {
     let members = store.group(group)?.members;
-    Ok(mentions_with(
+    Ok(scan_mentions(
         text,
         &crate::agents::mention_targets(store, &members)?,
+        crate::relay_client::room_directory(store, group)?.as_ref(),
     ))
 }
 
@@ -1104,6 +1123,7 @@ pub fn start_instances(
         text,
         models,
         None,
+        &Default::default(),
     )
 }
 
@@ -1118,11 +1138,24 @@ pub fn start_instances_with_wiki_refs(
     text: &str,
     models: &std::collections::BTreeMap<String, String>,
     wiki_refs: Option<&[crate::wiki::ExplicitWikiRef]>,
+    remote_modes: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, String> {
     if text.trim().is_empty() || text.len() > 20_000 {
         return Err("群消息请填写 1–20000 字节，较大材料请放在项目文件中。".into());
     }
     let default_target = first;
+    let scanned = scanned_mentions(store, group, text)?;
+    if !scanned.invalid.is_empty() {
+        return Err(format!(
+            "无法投递到 {}：地址无效或对方未在房间挂载。",
+            scanned.invalid.join("、")
+        ));
+    }
+    let outbound = prepare_user_dispatches(store, group, text, &scanned, remote_modes, wiki_refs)?;
+    if let Some(outbound) = outbound.as_ref().filter(|_| scanned.local.is_empty()) {
+        store.ensure_session_open(group)?;
+        return send_remote_only(store, group, text, outbound);
+    }
     // Callers may pass several recipients or "all" (schedules); resolve before validating.
     let recipients = message_recipients_with(store, group, text, default_target)?;
     let first = recipients.first().ok_or("群内没有可用成员。")?.as_str();
@@ -1155,7 +1188,93 @@ pub fn start_instances_with_wiki_refs(
         models,
         wiki_refs,
         previous,
+        outbound.as_ref(),
     )
+}
+
+/// 用户消息里的远端收件人，已校验能力并确定模式。
+struct UserDispatches {
+    directory: crate::relay_client::RoomDirectory,
+    targets: Vec<(String, &'static str)>,
+}
+
+fn prepare_user_dispatches(
+    store: &Store,
+    group: &str,
+    text: &str,
+    scanned: &Mentions,
+    remote_modes: &std::collections::BTreeMap<String, String>,
+    wiki_refs: Option<&[crate::wiki::ExplicitWikiRef]>,
+) -> Result<Option<UserDispatches>, String> {
+    if scanned.remote.is_empty() {
+        return Ok(None);
+    }
+    // 附件、技能和知识库引用带有本机路径或私有内容，不能随任务发给他人。
+    if wiki_refs.is_some_and(|refs| !refs.is_empty())
+        || text.contains("\n文件路径：")
+        || text.contains("ai-gent-attachment:")
+    {
+        return Err("跨端任务暂不支持附件和知识库引用，请移除后发送。".into());
+    }
+    let directory = crate::relay_client::room_directory(store, group)?
+        .ok_or("该群聊尚未绑定共享协作房间。")?;
+    if directory.my_handle.is_empty() {
+        return Err("尚未登录该 Relay 服务，无法跨端派发。".into());
+    }
+    let targets = scanned
+        .remote
+        .iter()
+        .map(|address| {
+            let peer = remote::find_peer(&directory, address)?;
+            let mode = remote::pick_mode(peer, remote_modes.get(address).map(String::as_str))?;
+            Ok((peer.address.clone(), mode))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Some(UserDispatches { directory, targets }))
+}
+
+fn insert_user_dispatches(
+    connection: &rusqlite::Connection,
+    group: &str,
+    message_id: &str,
+    text: &str,
+    outbound: &UserDispatches,
+) -> Result<(), String> {
+    for (address, mode) in &outbound.targets {
+        remote::insert(
+            connection,
+            &outbound.directory,
+            &remote::NewDispatch {
+                conversation_id: group,
+                task_id: None,
+                message_id,
+                source_agent: "user",
+                target_address: address,
+                mode,
+                instruction: text,
+                return_to_sender: false,
+                generation: 0,
+                parent_input_id: None,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+// 只发给远端时不创建本机任务，也不要求本机模型就绪。
+fn send_remote_only(
+    store: &Store,
+    group: &str,
+    text: &str,
+    outbound: &UserDispatches,
+) -> Result<Value, String> {
+    let message = uuid::Uuid::new_v4().to_string();
+    let mut connection = store.connect()?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'user',?3,?4)", params![group,message,text,outbound.targets[0].0]).map_err(|e|e.to_string())?;
+    insert_user_dispatches(&tx, group, &message, text, outbound)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(json!({"remote":outbound.targets.len()}))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1288,7 @@ fn enqueue_group_user_message(
     models: &std::collections::BTreeMap<String, String>,
     wiki_refs: Option<&[crate::wiki::ExplicitWikiRef]>,
     previous: Option<Task>,
+    outbound: Option<&UserDispatches>,
 ) -> Result<Value, String> {
     let recipients = message_recipients_with(store, group, text, default_target)?;
     for recipient in &recipients {
@@ -1235,6 +1355,9 @@ fn enqueue_group_user_message(
     for recipient in &recipients {
         let model = models.get(recipient).map(String::as_str).unwrap_or("");
         tx.execute("INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,generation) VALUES(?1,?2,?3,?4,?5,(SELECT generation FROM group_tasks WHERE id=?1))", params![id,message,recipient,model,text]).map_err(|e|e.to_string())?;
+    }
+    if let Some(outbound) = outbound {
+        insert_user_dispatches(&tx, group, &message, text, outbound)?;
     }
     tx.execute("UPDATE group_tasks SET status=CASE WHEN status='paused' THEN 'paused' ELSE 'running' END,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1", [&id]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -1545,7 +1668,8 @@ fn finalize_if_quiescent(store: &Store, id: &str) -> Result<bool, String> {
     let pending: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND status IN ('starting','running'))
-             OR EXISTS(SELECT 1 FROM group_task_inputs WHERE task_id=?1 AND status IN ('queued','selected'))",
+             OR EXISTS(SELECT 1 FROM group_task_inputs WHERE task_id=?1 AND status IN ('queued','selected'))
+             OR EXISTS(SELECT 1 FROM group_remote_dispatches WHERE task_id=?1 AND return_to_sender=1 AND continued=0 AND status!='cancelled')",
             [id],
             |r| r.get(0),
         )
@@ -2080,7 +2204,9 @@ fn finish_attempt(
 
 pub(crate) mod dispatch;
 mod mentions;
+pub(crate) mod message_query;
 mod prompt;
+pub(crate) mod remote;
 
 use dispatch::*;
 use mentions::*;

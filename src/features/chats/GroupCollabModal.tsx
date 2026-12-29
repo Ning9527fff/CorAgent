@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Dialog from "../../components/Dialog";
 import GroupCollabTabs from "./GroupCollabTabs";
 import { desktop } from "./api";
@@ -25,12 +25,21 @@ const ROOM_SETTINGS_LABELS: Record<"bound" | "unbound", string> = { bound: "房�
 
 interface IdeaTabProps { groupId: string; ideas: GroupIdea[]; onReload: () => Promise<void>; onError: (message: string) => void; notify: (text: string) => void; }
 
+function createClientIdeaId(): string {
+  const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2, 14)}`;
+  return `idea-${rand}`;
+}
+
 function IdeaBoardTab({ groupId, ideas, onReload, onError, notify }: IdeaTabProps) {
   const [filter, setFilter] = useState<IdeaStatus | "all">("all");
   const [title, setTitle] = useState("");
   const [summary, setSummary] = useState("");
   const [status, setStatus] = useState<IdeaStatus>("inbox");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const pendingNewRef = useRef<{ fingerprint: string; id: string } | null>(null);
+  useEffect(() => { pendingNewRef.current = null; }, [groupId]);
   const counts = useMemo(() => countIdeasByStatus(ideas), [ideas]);
   const visibleIdeas = useMemo(() => filterGroupIdeas(ideas, filter), [ideas, filter]);
   const filterKeys: Array<IdeaStatus | "all"> = ["all", ...IDEA_STATUS_ORDER];
@@ -44,8 +53,14 @@ function IdeaBoardTab({ groupId, ideas, onReload, onError, notify }: IdeaTabProp
 
   async function handleAddIdea() {
     if (!title.trim()) return;
+    const fingerprint = JSON.stringify([groupId, title.trim(), summary.trim(), status]);
+    const ideaId = pendingNewRef.current?.fingerprint === fingerprint
+      ? pendingNewRef.current.id
+      : createClientIdeaId();
+    pendingNewRef.current = { fingerprint, id: ideaId };
     await runIdeaAction("__new__", async () => {
-      await upsertGroupIdea({ groupId, title, summary, status });
+      await upsertGroupIdea({ groupId, id: ideaId, title, summary, status });
+      pendingNewRef.current = null;
       setTitle(""); setSummary(""); setStatus("inbox");
       return "已添加团队 Idea 卡片";
     });
@@ -117,6 +132,9 @@ export default function GroupCollabModal({
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState("");
+  const scopeKey = `${groupId}::${relayStatus?.server_url ?? ""}::${relayStatus?.room_id ?? ""}`;
+  const scopeRef = useRef(scopeKey);
+  scopeRef.current = scopeKey;
 
   async function fetchCollabBundle() {
     const [nextIdeas, nextDocs, nextEnvelopes, nextPatches] = await Promise.all([
@@ -129,24 +147,31 @@ export default function GroupCollabModal({
   }
 
   useEffect(() => {
+    const requestedScope = scopeKey;
     let active = true;
     setLoading(true);
     setError("");
     void fetchCollabBundle()
       .then(res => {
-        if (!active) return;
+        if (!active || scopeRef.current !== requestedScope) return;
         setIdeas(res.nextIdeas);
         setDocs(res.nextDocs);
         setEnvelopes(res.nextEnvelopes);
         setPatches(res.nextPatches);
       })
-      .catch(cause => { if (active) setError(String(cause)); })
-      .finally(() => { if (active) setLoading(false); });
+      .catch(cause => {
+        if (!active || scopeRef.current !== requestedScope) return;
+        setIdeas([]);
+        setError(String(cause));
+      })
+      .finally(() => { if (active && scopeRef.current === requestedScope) setLoading(false); });
     return () => { active = false; };
-  }, [groupId, relayStatus?.room_id]);
+  }, [scopeKey]);
 
   async function reloadAll() {
+    const requestedScope = scopeKey;
     const res = await fetchCollabBundle();
+    if (scopeRef.current !== requestedScope) return;
     setIdeas(res.nextIdeas);
     setDocs(res.nextDocs);
     setEnvelopes(res.nextEnvelopes);

@@ -12,6 +12,29 @@ use serde_json::json;
 /// Maximum UTF-8 byte budget allocated to shared group governance context inside prompts.
 const MAX_SHARED_CONTEXT_BYTES: usize = 6_000;
 
+/// Shared Wiki files that stay in every group prompt even for ordinary discussion.
+const ALWAYS_INCLUDED_DOCS_SQL: &str =
+    "doc_kind = 'agent_record' OR (doc_kind = 'wiki' AND slug = 'team-consensus')";
+
+/// Controls which optional sections of the shared governance context are built.
+/// Defaults to everything so existing callers keep their behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SharedContextFilter {
+    /// Include shared Wiki docs other than the always-included outline and team consensus.
+    pub include_other_wiki: bool,
+    /// Include the active team Idea board.
+    pub include_ideas: bool,
+}
+
+impl Default for SharedContextFilter {
+    fn default() -> Self {
+        Self {
+            include_other_wiki: true,
+            include_ideas: true,
+        }
+    }
+}
+
 /// Shared group Wiki entry or `agentRecord` outline scoped to a single `group_id`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GroupSharedDoc {
@@ -169,22 +192,40 @@ pub(super) async fn shared_doc_upsert_with(
 }
 
 /// Builds a structured `<6 KB` prompt section containing shared `agentRecord`, `wiki`, and active Ideas.
+#[allow(dead_code)] // Kept for callers that need the full unfiltered context (tests and future callers).
 pub(crate) fn build_group_shared_context(
     store: &Store,
     raw_gid: &str,
+) -> Result<Option<String>, String> {
+    build_group_shared_context_filtered(store, raw_gid, SharedContextFilter::default())
+}
+
+/// Builds the shared context with optional sections controlled by `filter`.
+/// The row filter runs before `LIMIT`, and the always-included outline and team consensus sort
+/// first so other Wiki docs or Ideas cannot push them out of the row limit or byte budget.
+pub(crate) fn build_group_shared_context_filtered(
+    store: &Store,
+    raw_gid: &str,
+    filter: SharedContextFilter,
 ) -> Result<Option<String>, String> {
     let gid = store
         .parent_group_id(raw_gid.trim())
         .unwrap_or_else(|_| raw_gid.trim().to_owned());
     let conn = store.connect()?;
+    let include_other_wiki = i64::from(filter.include_other_wiki);
     let mut doc_st = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT doc_kind, slug, title, content, version FROM group_shared_docs
-             WHERE group_id = ?1 ORDER BY CASE doc_kind WHEN 'agent_record' THEN 0 ELSE 1 END, updated_at DESC LIMIT 6",
-        )
+             WHERE group_id = ?1 AND (?2 = 1 OR {ALWAYS_INCLUDED_DOCS_SQL})
+             ORDER BY CASE
+                 WHEN doc_kind = 'agent_record' THEN 0
+                 WHEN {ALWAYS_INCLUDED_DOCS_SQL} THEN 1
+                 ELSE 2
+             END, updated_at DESC LIMIT 6"
+        ))
         .map_err(|e| e.to_string())?;
     let docs = doc_st
-        .query_map([&gid], |r| {
+        .query_map(params![gid, include_other_wiki], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -196,24 +237,51 @@ pub(crate) fn build_group_shared_context(
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let mut idea_st = conn
-        .prepare(
-            "SELECT title, summary, status, author_label FROM group_ideas
-             WHERE group_id = ?1 AND status IN ('discussing', 'scheduled') ORDER BY updated_at DESC LIMIT 12",
-        )
-        .map_err(|e| e.to_string())?;
-    let ideas = idea_st
-        .query_map([&gid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+    let ideas = if !filter.include_ideas {
+        Vec::new()
+    } else if let Some(binding) = load_group_status(store, &gid)? {
+        let mut idea_st = conn
+            .prepare(
+                "SELECT title, summary, status, author_label FROM relay_room_ideas
+                 WHERE server_url = ?1 AND room_id = ?2 AND deleted = 0 AND status IN ('discussing', 'scheduled')
+                 ORDER BY last_seq DESC, updated_at DESC LIMIT 12",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = idea_st
+            .query_map(params![binding.server_url, binding.room_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    } else {
+        let mut idea_st = conn
+            .prepare(
+                "SELECT title, summary, status, author_label FROM group_ideas
+                 WHERE group_id = ?1 AND status IN ('discussing', 'scheduled')
+                 ORDER BY updated_at DESC LIMIT 12",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = idea_st
+            .query_map([&gid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
     if docs.is_empty() && ideas.is_empty() {
         return Ok(None);
     }
@@ -274,20 +342,43 @@ pub(super) fn synthesize_group_governance_doc(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     msgs.reverse();
-    let mut idea_st = conn
-        .prepare("SELECT title, summary, status FROM group_ideas WHERE group_id = ?1 ORDER BY updated_at DESC LIMIT 10")
-        .map_err(|e| e.to_string())?;
-    let ideas = idea_st
-        .query_map([gid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
+    let ideas = if let Some(binding) = load_group_status(store, gid)? {
+        let mut idea_st = conn
+            .prepare(
+                "SELECT title, summary, status FROM relay_room_ideas
+                 WHERE server_url = ?1 AND room_id = ?2 AND deleted = 0
+                 ORDER BY last_seq DESC, updated_at DESC LIMIT 10",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = idea_st
+            .query_map(params![binding.server_url, binding.room_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    } else {
+        let mut idea_st = conn
+            .prepare("SELECT title, summary, status FROM group_ideas WHERE group_id = ?1 ORDER BY updated_at DESC LIMIT 10")
+            .map_err(|e| e.to_string())?;
+        let rows = idea_st
+            .query_map([gid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
     let mut body = format!("# {title}\n\n## 活跃议题与看板切片\n");
     if ideas.is_empty() {
         body.push_str("- （暂无看板条目）\n");
@@ -432,4 +523,121 @@ pub(super) fn latest_doc_version(store: &Store, gid: &str, kind: &str, slug: &st
         .optional()
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared_fixture() -> (tempfile::TempDir, Store, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+        let group = store
+            .create_group_in("shared", vec!["codex".into()], None, &dir.path().join("groups"))
+            .unwrap();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO group_shared_docs(group_id,doc_kind,slug,title,content,version,updated_by)
+             VALUES(?1,'agent_record','latest-outline','任务大纲','大纲',1,'alice')",
+            [&group.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO group_shared_docs(group_id,doc_kind,slug,title,content,version,updated_by)
+             VALUES(?1,'wiki','team-consensus','群公共知识共识','共识',1,'alice')",
+            [&group.id],
+        )
+        .unwrap();
+        for index in 0..8 {
+            conn.execute(
+                "INSERT INTO group_shared_docs(group_id,doc_kind,slug,title,content,version,updated_by,updated_at)
+                 VALUES(?1,'wiki',?2,?3,'普通词条',1,'alice',?4)",
+                params![
+                    &group.id,
+                    format!("note-{index}"),
+                    format!("普通词条 {index}"),
+                    format!("2099-01-{:02}T00:00:00.000Z", index + 1)
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO group_ideas(id,group_id,title,summary,status,author_label)
+             VALUES('idea-1',?1,'活跃议题','说明','discussing','@alice')",
+            [&group.id],
+        )
+        .unwrap();
+        (dir, store, group.id)
+    }
+
+    #[test]
+    fn default_shared_context_keeps_every_section_and_priority_docs() {
+        let (_dir, store, group) = shared_fixture();
+        let ctx = build_group_shared_context(&store, &group).unwrap().unwrap();
+        assert!(ctx.contains("任务大纲"));
+        assert!(ctx.contains("群公共知识共识"));
+        assert!(ctx.contains("活跃团队 Idea 看板"));
+        assert!(ctx.len() <= MAX_SHARED_CONTEXT_BYTES);
+        let note_count = (0..8).filter(|i| ctx.contains(&format!("普通词条 {i}"))).count();
+        assert!(note_count <= 4, "row limit must still cap other wiki docs: {ctx}");
+    }
+
+    #[test]
+    fn filtered_shared_context_keeps_outline_and_consensus_only_when_optional_sections_are_off() {
+        let (_dir, store, group) = shared_fixture();
+        let filter = SharedContextFilter {
+            include_other_wiki: false,
+            include_ideas: false,
+        };
+        let ctx = build_group_shared_context_filtered(&store, &group, filter)
+            .unwrap()
+            .unwrap();
+        assert!(ctx.contains("任务大纲"));
+        assert!(ctx.contains("群公共知识共识"));
+        assert!(!ctx.contains("普通词条"));
+        assert!(!ctx.contains("活跃团队 Idea 看板"));
+    }
+
+    #[test]
+    fn consensus_is_not_crowded_out_by_newer_other_wiki_docs() {
+        let (_dir, store, group) = shared_fixture();
+        let filter = SharedContextFilter {
+            include_other_wiki: true,
+            include_ideas: false,
+        };
+        let ctx = build_group_shared_context_filtered(&store, &group, filter)
+            .unwrap()
+            .unwrap();
+        assert!(ctx.contains("任务大纲"));
+        assert!(ctx.contains("群公共知识共识"));
+        assert!(!ctx.contains("活跃团队 Idea 看板"));
+    }
+
+    #[test]
+    fn filtered_context_returns_none_when_only_idea_board_is_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+        let group = store
+            .create_group_in("ideas", vec!["codex".into()], None, &dir.path().join("groups"))
+            .unwrap();
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_ideas(id,group_id,title,summary,status,author_label)
+                 VALUES('idea-1',?1,'活跃议题','说明','discussing','@alice')",
+                [&group.id],
+            )
+            .unwrap();
+        let filter = SharedContextFilter {
+            include_other_wiki: false,
+            include_ideas: false,
+        };
+        assert_eq!(
+            build_group_shared_context_filtered(&store, &group.id, filter).unwrap(),
+            None
+        );
+        let ctx = build_group_shared_context(&store, &group.id).unwrap().unwrap();
+        assert!(ctx.contains("活跃团队 Idea 看板"));
+    }
 }

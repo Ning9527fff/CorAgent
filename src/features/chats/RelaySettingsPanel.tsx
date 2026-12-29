@@ -14,10 +14,10 @@ import {
   loginRelayAccount,
   logoutRelayAccount,
   registerRelayAccount,
-  RELAY_AVAILABILITY_MAP,
   RELAY_CAPABILITIES,
   RELAY_CAPABILITY_LABELS,
   RELAY_ROOM_MODE_LABELS,
+  resolvePeerPresence,
   specsToSelection,
   subscribeRelayStatus,
   updateRelayRoomAgents,
@@ -279,16 +279,17 @@ function BoundRoomCard({
           </span>
           <div className="provider-caps" style={{ marginTop: 6 }}>
             {room.peers.map(peer => {
-              const avail = RELAY_AVAILABILITY_MAP[peer.availability] ?? {
-                label: peer.availability,
-                ready: false,
-              };
+              const presence = resolvePeerPresence(peer);
               const capsText = peer.capabilities
                 .map(cap => RELAY_CAPABILITY_LABELS[cap] ?? cap)
                 .join("/");
               return (
-                <span className="provider-cap-pill" key={peer.address}>
-                  {peer.address} · {avail.label}
+                <span
+                  className="provider-cap-pill"
+                  key={peer.address}
+                  title={`${presence.label}：${presence.detail}`}
+                >
+                  {peer.address} · {presence.label}
                   {capsText ? ` [${capsText}]` : ""}
                 </span>
               );

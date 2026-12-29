@@ -37,6 +37,60 @@ export const RELAY_AVAILABILITY_MAP: Record<string, { label: string; ready: bool
   offline: { label: "离线", ready: false },
 };
 
+export type PresenceTone = "online" | "offline" | "unknown";
+
+export interface PresenceView {
+  tone: PresenceTone;
+  label: string;
+  detail: string;
+}
+
+/// Dynamic presence reported by the server for an exposed room agent.
+/// Missing or unrecognized values must degrade to unknown instead of reusing
+/// the static `availability` configuration (older servers omit `presence`).
+export function resolvePeerPresence(peer: Pick<RoomPeerAgent, "presence">): PresenceView {
+  const status = peer.presence?.status;
+  if (status === "online") {
+    return { tone: "online", label: "在线", detail: "对方客户端近期持续上报可调度状态" };
+  }
+  if (status === "offline") {
+    return { tone: "offline", label: "离线", detail: "对方客户端上报不可用或超过约 65 秒未上报" };
+  }
+  return {
+    tone: "unknown",
+    label: "未知",
+    detail: "暂无可靠心跳；可能是对方客户端版本较旧、尚未上报或请求失败",
+  };
+}
+
+/// Local agent presence probed from this machine's runtime health.
+export interface LocalAgentPresence {
+  agent_id: string;
+  status: string;
+  reason: string;
+  checked_at: string;
+}
+
+export function resolveLocalPresence(
+  presence: LocalAgentPresence | undefined,
+): PresenceView {
+  const status = presence?.status;
+  if (status === "online") {
+    return { tone: "online", label: "在线", detail: presence?.reason || "本机运行组件可用" };
+  }
+  if (status === "offline") {
+    return { tone: "offline", label: "离线", detail: presence?.reason || "本机运行组件不可用或已停用" };
+  }
+  return {
+    tone: "unknown",
+    label: "未知",
+    detail: presence?.reason || "未能取得本机运行组件的可靠状态",
+  };
+}
+
+export const PRESENCE_LEGEND =
+  "在线状态表示当前应用可接收并调度该 Agent 的任务（本机按运行组件与轻量实时检查判定；跨端由对方客户端约每 20 秒上报、约 65 秒超时），不代表模型正在生成，空闲时不会调用模型。";
+
 export type IdeaStatus = "inbox" | "discussing" | "scheduled" | "archived";
 
 export const IDEA_STATUS_ORDER: IdeaStatus[] = [
@@ -225,10 +279,12 @@ export interface RoomPeerAgent {
   model_hint: string | null;
   capabilities: string[];
   availability: string;
+  presence?: { status: string; last_seen_at?: string | null } | null;
   updated_at: string;
 }
 
 export interface SharedGroupStatus {
+  my_handle: string;
   group_id: string;
   server_url: string;
   room_id: string;
@@ -499,12 +555,12 @@ export function formatCollabTime(value: string | null | undefined): string {
 }
 
 export function formatPeerOptionLabel(peer: RoomPeerAgent): string {
-  const avail = RELAY_AVAILABILITY_MAP[peer.availability]?.label ?? peer.availability;
+  const presence = resolvePeerPresence(peer);
   const caps = peer.capabilities
     .map(cap => RELAY_CAPABILITY_LABELS[cap] ?? cap)
     .join("/");
   const capSuffix = caps ? ` · ${caps}` : "";
-  return `${peer.address} · ${peer.agent_display_name}（${avail}${capSuffix}）`;
+  return `${peer.address} · ${peer.agent_display_name}（${presence.label}${capSuffix}）`;
 }
 
 export function resolvePreferredSubagent(
@@ -751,6 +807,18 @@ export async function updateRelayRoomAgents(
 export async function getRelayGroupStatus(groupId: string): Promise<SharedGroupStatus | null> {
   if (!desktop || !groupId.trim()) return null;
   return invoke<SharedGroupStatus | null>("relay_group_status", { groupId });
+}
+
+/// Probes local agent presence (dynamic availability) for a group's members.
+export async function getAgentPresence(groupId?: string): Promise<LocalAgentPresence[]> {
+  if (!desktop) return [];
+  try {
+    return await invoke<LocalAgentPresence[]>("agent_presence_list", {
+      groupId: groupId ?? null,
+    });
+  } catch {
+    return [];
+  }
 }
 
 export async function syncRelayGroup(groupId: string): Promise<RelaySyncSummary> {

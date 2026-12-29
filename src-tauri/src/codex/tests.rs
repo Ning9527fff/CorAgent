@@ -23,7 +23,7 @@
         #[cfg(any(windows, unix))]
         let job = ProcessJob::attach(&child).unwrap();
         let client = Client {
-            input: Mutex::new(child.stdin.take().unwrap()),
+            input: Arc::new(Mutex::new(child.stdin.take().unwrap())),
             child: Mutex::new(child),
             pending: Mutex::new(HashMap::new()),
             compact_waiters: Mutex::new(HashMap::new()),

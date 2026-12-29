@@ -1,17 +1,19 @@
+use crate::collaboration::remote;
 use super::dispatch::{dispatch_remote_envelope_with, RemoteDispatchInput};
 use super::evolution::{build_evolution_snapshot, SubagentEvolutionSnapshot};
 use super::governance::{
     list_shared_docs, run_creator_subagent_with, shared_doc_upsert_with, GroupSharedDoc,
 };
 use super::http::RelayTransport;
-use super::ideas::{idea_delete_with, idea_upsert_with, list_group_ideas, GroupIdea};
+use super::ideas::{idea_delete_with, idea_upsert_with, list_group_ideas_with, GroupIdea};
 use super::patches::{
     apply_patch_stream, check_patch_stream, list_patch_streams, reject_patch_stream,
     RelayPatchStream,
 };
 use super::store::{
     clear_account_token, ensure_local_group_for_room, list_accounts, load_group_status,
-    normalize_server_url, persist_room_binding, precheck_local_group, prepare_exposed_agents,
+    normalize_server_url, open_outbound_envelope_ids, persist_room_binding, precheck_local_group,
+    prepare_exposed_agents,
     reconcile_completed_envelopes, refresh_cached_peers, require_active_account,
     require_active_token, save_account, update_exposed_and_peers, RelayAccountView,
     SharedGroupStatus,
@@ -417,10 +419,78 @@ pub(super) async fn envelope_list_with(
     let list = transport
         .list_envelopes(&binding.server_url, &token, &binding.room_id, None)
         .await?;
-    if reconcile_completed_envelopes(store, &group_id, &binding.room_id, &my_handle, &list)? > 0 {
+    let missing = fetch_unlisted_envelopes(
+        store, transport, &group_id, &binding, &my_handle, &token, &list,
+    )
+    .await?;
+    // 网络等待期间账号或房间绑定可能已切换，此时不落库。
+    let unchanged = load_group_status(store, &group_id)?.is_some_and(|now| {
+        now.server_url == binding.server_url && now.room_id == binding.room_id
+    }) && require_active_account(store, &binding.server_url)?.0 == my_handle;
+    if !unchanged {
+        return Ok(list);
+    }
+    let mut tracked = list.clone();
+    tracked.extend(missing);
+    if reconcile_completed_envelopes(store, &group_id, &binding.room_id, &my_handle, &tracked)? > 0
+    {
         crate::events::emit_conversation_sync(&group_id);
     }
+    for conversation in remote::apply_envelopes(
+        store,
+        &binding.server_url,
+        &binding.room_id,
+        &my_handle,
+        &tracked,
+    )? {
+        crate::events::emit_conversation_sync(&conversation);
+    }
     Ok(list)
+}
+
+/// 同时进行的按 ID 补取上限。
+const ENVELOPE_FETCH_CONCURRENCY: usize = 4;
+
+/// 列表只含房间最早的一批信封，其余在途信封按 ID 补取（ADR 0016）。
+/// 单项失败（含旧版 Relay 无此接口）只跳过，留待下次同步。
+async fn fetch_unlisted_envelopes(
+    store: &Store,
+    transport: &RelayTransport,
+    group_id: &str,
+    binding: &SharedGroupStatus,
+    my_handle: &str,
+    token: &str,
+    list: &[RelayEnvelope],
+) -> Result<Vec<RelayEnvelope>, String> {
+    let ids: Vec<String> = open_outbound_envelope_ids(
+        store,
+        group_id,
+        &binding.server_url,
+        &binding.room_id,
+        my_handle,
+    )?
+    .into_iter()
+    .filter(|id| !list.iter().any(|envelope| &envelope.id == id))
+    .collect();
+    let mut found = Vec::new();
+    for chunk in ids.chunks(ENVELOPE_FETCH_CONCURRENCY) {
+        let fetched = futures_util::future::join_all(chunk.iter().map(|id| {
+            transport.get_envelope(&binding.server_url, token, &binding.room_id, id)
+        }))
+        .await;
+        for (id, envelope) in chunk.iter().zip(fetched) {
+            let Ok(envelope) = envelope else {
+                continue;
+            };
+            if &envelope.id == id
+                && envelope.room_id == binding.room_id
+                && envelope.from_handle == my_handle
+            {
+                found.push(envelope);
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[tauri::command]
@@ -482,9 +552,9 @@ pub async fn relay_idea_list(
     app: tauri::AppHandle,
     group_id: String,
 ) -> Result<Vec<GroupIdea>, String> {
-    tauri::async_runtime::spawn_blocking(move || list_group_ideas(&app.state::<Store>(), &group_id))
-        .await
-        .map_err(|e| e.to_string())?
+    let transport = RelayTransport::production()?;
+    let store = app.state::<Store>();
+    list_group_ideas_with(&store, &transport, &group_id).await
 }
 
 #[allow(clippy::too_many_arguments)]

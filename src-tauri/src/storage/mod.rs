@@ -116,6 +116,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/037_dev_contracts.sql"),
     include_str!("../../migrations/038_multiplayer_relay.sql"),
     include_str!("../../migrations/039_antigravity_and_trae.sql"),
+    include_str!("../../migrations/040_group_remote_dispatches.sql"),
+    include_str!("../../migrations/041_relay_idea_mirrors.sql"),
 ];
 
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

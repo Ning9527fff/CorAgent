@@ -156,6 +156,8 @@ impl RelayStore {
         let conn = store.connect().map_err(|e| e.message)?;
         conn.execute_batch(RELAY_SCHEMA_SQL)
             .map_err(|e| format!("初始化 Relay 数据库表结构失败：{e}"))?;
+        ensure_presence_columns(&conn)
+            .map_err(|e| format!("升级 Relay 数据库状态字段失败：{e}"))?;
         Ok(store)
     }
 
@@ -492,7 +494,7 @@ fn allocate_unique_invite_code(conn: &Connection) -> Result<String, ApiError> {
     Err(ApiError::internal("无法生成唯一房间邀请码"))
 }
 
-fn now_epoch() -> i64 {
+pub(super) fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -573,6 +575,23 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Adds the optional presence state columns to databases created by older
+/// Relay builds. Existing rows keep NULL, which clients treat as unknown.
+fn ensure_presence_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(relay_room_agents)")?;
+    let columns = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !columns.iter().any(|c| c == "presence_status") {
+        conn.execute_batch("ALTER TABLE relay_room_agents ADD COLUMN presence_status TEXT")?;
+    }
+    if !columns.iter().any(|c| c == "presence_last_seen_at") {
+        conn.execute_batch("ALTER TABLE relay_room_agents ADD COLUMN presence_last_seen_at TEXT")?;
+    }
+    Ok(())
+}
+
 const RELAY_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS relay_users (
     user_id TEXT PRIMARY KEY,
@@ -613,6 +632,8 @@ CREATE TABLE IF NOT EXISTS relay_room_agents (
     model_hint TEXT,
     capabilities_json TEXT NOT NULL,
     availability TEXT NOT NULL,
+    presence_status TEXT,
+    presence_last_seen_at TEXT,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     PRIMARY KEY (room_id, user_id, agent_id)
 );
@@ -629,6 +650,8 @@ CREATE TABLE IF NOT EXISTS relay_events (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_events_room_client
     ON relay_events(room_id, client_event_id)
     WHERE client_event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_relay_events_room_type_seq
+    ON relay_events(room_id, event_type, seq);
 CREATE TABLE IF NOT EXISTS relay_envelopes (
     id TEXT PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES relay_rooms(room_id) ON DELETE CASCADE,
@@ -650,3 +673,445 @@ CREATE TABLE IF NOT EXISTS relay_envelopes (
 CREATE INDEX IF NOT EXISTS idx_relay_envelopes_room_claim
     ON relay_envelopes(room_id, to_handle, status, created_at);
 ";
+
+use crate::message_query::{
+    clip_utf8, find_ignore_case, format_cursor, member_matches, min_snippet_bytes,
+    min_text_bytes, normalize_limit, parse_relay_cursor, parse_relay_message_ref,
+    relay_message_id, sanitize_public_message, search_snippet, slice_by_chars,
+    validate_request, BodyBudget, MessageQueryItem, MessageQueryRequest, MessageQueryResult,
+    RelayMessageQueryRequest, DEFAULT_LIST_LIMIT, LIST_ITEM_MAX_BYTES, MAX_SCAN_ROWS,
+    RELAY_CURSOR_PREFIX, SEARCH_SNIPPET_MAX_BYTES,
+};
+
+struct RelayChatRow {
+    seq: i64,
+    client_event_id: Option<String>,
+    role: String,
+    agent_address: String,
+    actor_handle: String,
+    sender: String,
+    text: String,
+    created_at: String,
+}
+
+impl RelayChatRow {
+    fn into_item_from_sanitized(
+        self,
+        room_id: &str,
+        sanitized: String,
+        budget: &mut BodyBudget,
+        max_item_bytes: usize,
+        snippet_query: Option<&str>,
+    ) -> Option<MessageQueryItem> {
+        let (text, truncated) = if let Some(query) = snippet_query {
+            let wanted = SEARCH_SNIPPET_MAX_BYTES.min(max_item_bytes).min(budget.remaining());
+            let (snippet, more) = search_snippet(&sanitized, query, 60, wanted)?;
+            budget.take(snippet.len());
+            let truncated = more || snippet.len() < sanitized.len();
+            if truncated {
+                budget.mark_truncated();
+            }
+            (snippet, truncated)
+        } else {
+            let wanted = max_item_bytes.min(budget.remaining());
+            let (clipped, more) = clip_utf8(&sanitized, wanted);
+            budget.take(clipped.len());
+            if more {
+                budget.mark_truncated();
+            }
+            (clipped, more)
+        };
+        Some(MessageQueryItem {
+            source: "relay".into(),
+            id: relay_message_id(room_id, self.seq),
+            local_seq: None,
+            room_id: Some(room_id.to_owned()),
+            relay_seq: Some(self.seq),
+            client_event_id: self.client_event_id,
+            sender: self.sender,
+            created_at: self.created_at,
+            text,
+            truncated,
+            next_offset_chars: None,
+        })
+    }
+
+    fn matches_member(&self, member: &str) -> bool {
+        let remote_user = (self.role == "user").then(|| self.actor_handle.as_str());
+        member_matches(&self.role, &self.agent_address, remote_user, member)
+    }
+}
+
+/// Parses one `chat_message` event payload into the public view. Only ordinary
+/// user/assistant text messages are exposed; anything else is ignored.
+fn parse_chat_event(
+    seq: i64,
+    actor_handle: &str,
+    client_event_id: Option<String>,
+    payload_json: &str,
+    created_at: &str,
+) -> Option<RelayChatRow> {
+    let payload: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let text = payload
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let role = match payload.get("role").and_then(serde_json::Value::as_str) {
+        Some("assistant") => "assistant",
+        Some("user") | None => "user",
+        _ => return None,
+    };
+    let raw_agent = payload
+        .get("agent")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let (agent_address, sender) = if role == "assistant" {
+        let address = if raw_agent.starts_with('@') {
+            raw_agent.to_owned()
+        } else if raw_agent.is_empty() {
+            format!("@{actor_handle}/assistant")
+        } else {
+            format!("@{actor_handle}/{raw_agent}")
+        };
+        (address.clone(), address)
+    } else {
+        let address = format!("@{actor_handle}");
+        (address.clone(), address)
+    };
+    Some(RelayChatRow {
+        seq,
+        client_event_id,
+        role: role.to_owned(),
+        agent_address,
+        actor_handle: actor_handle.to_owned(),
+        sender,
+        text: text.to_owned(),
+        created_at: created_at.to_owned(),
+    })
+}
+
+fn query_relay_get_row(
+    conn: &Connection,
+    room_id: &str,
+    seq: i64,
+    before_seq: Option<i64>,
+) -> Result<Option<RelayChatRow>, ApiError> {
+    if before_seq.is_some_and(|cutoff| seq > cutoff) {
+        return Ok(None);
+    }
+    let row = conn
+        .query_row(
+            "SELECT seq, actor_handle, client_event_id, payload_json, created_at
+             FROM relay_events
+             WHERE room_id=?1 AND seq=?2 AND event_type='chat_message'",
+            params![room_id, seq],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::internal)?;
+    Ok(row.and_then(|(seq, actor, client_event_id, payload, created_at)| {
+        parse_chat_event(seq, &actor, client_event_id, &payload, &created_at)
+    }))
+}
+
+fn relay_scan_batch(
+    conn: &Connection,
+    room_id: &str,
+    after_seq: i64,
+    before_seq: Option<i64>,
+    fetch: usize,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<Vec<(i64, Option<RelayChatRow>)>, ApiError> {
+    let mut sql = String::from(
+        "SELECT seq, actor_handle, client_event_id, payload_json, created_at
+         FROM relay_events
+         WHERE room_id=?1 AND event_type='chat_message' AND seq>?2",
+    );
+    let mut values: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Text(room_id.to_owned()),
+        rusqlite::types::Value::Integer(after_seq),
+    ];
+    if let Some(cutoff) = before_seq {
+        sql.push_str(&format!(" AND seq<=?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Integer(cutoff));
+    }
+    if let Some(since) = since {
+        sql.push_str(&format!(" AND created_at>=?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Text(since.trim().to_owned()));
+    }
+    if let Some(until) = until {
+        sql.push_str(&format!(" AND created_at<=?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Text(until.trim().to_owned()));
+    }
+    sql.push_str(&format!(" ORDER BY seq ASC LIMIT {fetch}"));
+    let mut stmt = conn.prepare(&sql).map_err(ApiError::internal)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(ApiError::internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::internal)?;
+    let scanned = rows
+        .into_iter()
+        .map(|(seq, actor, client_event_id, payload, created_at)| {
+            let row = parse_chat_event(seq, &actor, client_event_id, &payload, &created_at);
+            (seq, row)
+        })
+        .collect();
+    Ok(scanned)
+}
+
+/// Read-only query over a room's `chat_message` events. Membership is checked by
+/// the route before calling; snippets never span multiple events.
+pub(super) fn query_room_messages(
+    conn: &Connection,
+    room_id: &str,
+    wire: RelayMessageQueryRequest,
+) -> Result<MessageQueryResult, ApiError> {
+    let before_seq = wire.before_seq.filter(|v| *v >= 0);
+    let query = wire.query;
+    validate_request(&query).map_err(ApiError::bad_request)?;
+    let limit = normalize_limit(query.limit(), DEFAULT_LIST_LIMIT).map_err(ApiError::bad_request)?;
+    match &query {
+        MessageQueryRequest::Get { ids, offset_chars } => {
+            let offset = offset_chars.unwrap_or(0);
+            let mut budget = BodyBudget::new();
+            let mut items = Vec::new();
+            let mut missing = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Ok(seq) = parse_relay_message_ref(id, room_id) else {
+                    missing.push(id.clone());
+                    continue;
+                };
+                let Some(row) = query_relay_get_row(conn, room_id, seq, before_seq)? else {
+                    missing.push(id.clone());
+                    continue;
+                };
+                let Some(sanitized) = sanitize_public_message(&row.text) else {
+                    missing.push(id.clone());
+                    continue;
+                };
+                let (text, next_offset) = slice_by_chars(&sanitized, offset, budget.remaining());
+                let truncated = next_offset.is_some();
+                if truncated {
+                    budget.mark_truncated();
+                }
+                budget.take(text.len());
+                items.push(MessageQueryItem {
+                    source: "relay".into(),
+                    id: relay_message_id(room_id, row.seq),
+                    local_seq: None,
+                    room_id: Some(room_id.to_owned()),
+                    relay_seq: Some(row.seq),
+                    client_event_id: row.client_event_id,
+                    sender: row.sender,
+                    created_at: row.created_at,
+                    text,
+                    truncated,
+                    next_offset_chars: next_offset,
+                });
+            }
+            Ok(MessageQueryResult {
+                source: "relay".into(),
+                room_id: Some(room_id.to_owned()),
+                complete: true,
+                truncated: budget.truncated(),
+                items,
+                next_cursor: None,
+                warning: None,
+                missing_ids: missing,
+            })
+        }
+        MessageQueryRequest::List {
+            member,
+            since,
+            until,
+            ..
+        } => relay_page(
+            conn,
+            room_id,
+            before_seq,
+            &query,
+            member.as_deref(),
+            None,
+            since.as_deref(),
+            until.as_deref(),
+            limit,
+        ),
+        MessageQueryRequest::Search {
+            query: keyword,
+            member,
+            since,
+            until,
+            ..
+        } => relay_page(
+            conn,
+            room_id,
+            before_seq,
+            &query,
+            member.as_deref(),
+            Some(keyword.trim().to_lowercase()),
+            since.as_deref(),
+            until.as_deref(),
+            limit,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_page(
+    conn: &Connection,
+    room_id: &str,
+    before_seq: Option<i64>,
+    query: &MessageQueryRequest,
+    member: Option<&str>,
+    keyword_lower: Option<String>,
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: usize,
+) -> Result<MessageQueryResult, ApiError> {
+    let mut budget = BodyBudget::new();
+    let mut items = Vec::new();
+    let mut cursor = match query.after() {
+        None => 0,
+        Some(raw) => parse_relay_cursor(raw).map_err(ApiError::bad_request)?,
+    };
+    let mut scanned = 0usize;
+    let mut has_more = false;
+    loop {
+        if items.len() >= limit || scanned >= MAX_SCAN_ROWS {
+            has_more = items.len() >= limit || scanned >= MAX_SCAN_ROWS;
+            break;
+        }
+        let fetch = (limit + 1).min(50);
+        let batch = relay_scan_batch(conn, room_id, cursor, before_seq, fetch, since, until)?;
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        let mut consumed_all = true;
+        for (seq, scanned_row) in batch {
+            scanned += 1;
+            let Some(row) = scanned_row else {
+                // Malformed or non-public event: advance over the raw row so a
+                // full batch of them still makes progress and stays bounded.
+                cursor = seq;
+                if scanned >= MAX_SCAN_ROWS {
+                    has_more = true;
+                    consumed_all = false;
+                    break;
+                }
+                continue;
+            };
+            if let Some(member) = member {
+                if !row.matches_member(member) {
+                    cursor = seq;
+                    if scanned >= MAX_SCAN_ROWS {
+                        has_more = true;
+                        consumed_all = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let Some(sanitized) = sanitize_public_message(&row.text) else {
+                cursor = seq;
+                if scanned >= MAX_SCAN_ROWS {
+                    has_more = true;
+                    consumed_all = false;
+                    break;
+                }
+                continue;
+            };
+            if let Some(keyword) = keyword_lower.as_deref() {
+                if find_ignore_case(&sanitized, keyword).is_none() {
+                    cursor = seq;
+                    if scanned >= MAX_SCAN_ROWS {
+                        has_more = true;
+                        consumed_all = false;
+                        break;
+                    }
+                    continue;
+                }
+                if budget.remaining() < min_snippet_bytes(&sanitized, keyword, 60) {
+                    has_more = true;
+                    consumed_all = false;
+                    break;
+                }
+            } else if budget.remaining() < min_text_bytes(&sanitized) {
+                // Leave the row for the next page instead of skipping it.
+                has_more = true;
+                consumed_all = false;
+                break;
+            }
+            let item = if keyword_lower.is_some() {
+                row.into_item_from_sanitized(
+                    room_id,
+                    sanitized,
+                    &mut budget,
+                    SEARCH_SNIPPET_MAX_BYTES,
+                    keyword_lower.as_deref(),
+                )
+            } else {
+                row.into_item_from_sanitized(
+                    room_id,
+                    sanitized,
+                    &mut budget,
+                    LIST_ITEM_MAX_BYTES,
+                    None,
+                )
+            };
+            let Some(item) = item else {
+                cursor = seq;
+                continue;
+            };
+            cursor = seq;
+            items.push(item);
+            if items.len() >= limit {
+                has_more = true;
+                consumed_all = false;
+                break;
+            }
+        }
+        if !consumed_all {
+            break;
+        }
+        if batch_len < fetch {
+            break;
+        }
+    }
+    Ok(MessageQueryResult {
+        source: "relay".into(),
+        room_id: Some(room_id.to_owned()),
+        complete: true,
+        truncated: budget.truncated(),
+        items,
+        next_cursor: has_more.then(|| format_cursor(RELAY_CURSOR_PREFIX, cursor)),
+        warning: None,
+        missing_ids: Vec::new(),
+    })
+}

@@ -160,6 +160,30 @@
 .session-chat .outgoing .user-collapsible-bubble.is-collapsible { padding: 0; }
 .session-chat .outgoing .user-collapsible-bubble.is-collapsible .user-bubble-body-wrap { padding: 11px 16px 8px; }
 .session-chat .outgoing > .avatar { margin-top: 0; }
+.message-row.outgoing .message-content.has-remote-sender {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.message-row.outgoing .message-meta.is-remote-sender {
+  max-width: 100%;
+  min-width: 0;
+  justify-content: flex-end;
+}
+/* 覆盖 workbench.css 与 dark-theme.css 中对 .outgoing .message-meta > strong 的弱化样式 */
+:root .message-row.outgoing .message-meta.is-remote-sender > strong {
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root .session-chat .message-row.outgoing .message-meta.is-remote-sender > strong {
+  font-size: 12px;
+  font-weight: 550;
+}
 .session-chat .composer-area { padding: 8px 32px 14px; border-top: 0; }
 .session-chat .composer { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); padding: 12px 14px 9px; box-shadow: var(--shadow-soft); }
 .session-chat .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-soft); }
@@ -247,3 +271,15 @@
   .session-chat .conversation-welcome h2 { font-size: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { .session-actions { animation: none; } }
+
+/* Presence indicator: dot + text, never color alone */
+.presence-badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 999px; font-size: 12px; line-height: 1.4; white-space: nowrap; flex-shrink: 0; }
+.presence-badge-dot { width: 7px; height: 7px; border-radius: 50%; background: #94a3b8; flex-shrink: 0; }
+.presence-badge.presence-online { background: #dcfce7; color: #166534; }
+.presence-badge.presence-online .presence-badge-dot { background: #16a34a; }
+.presence-badge.presence-offline { background: #fee2e2; color: #991b1b; }
+.presence-badge.presence-offline .presence-badge-dot { background: #dc2626; }
+.presence-badge.presence-unknown { background: #f1f5f9; color: #475569; }
+.presence-badge.presence-unknown .presence-badge-dot { background: #94a3b8; border: 1px dashed #64748b; box-sizing: border-box; }
+.presence-detail { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.presence-legend { margin-top: 8px; line-height: 1.6; }

@@ -19,6 +19,43 @@ pub const ALLOWED_CAPABILITIES: &[&str] = &[CAP_DISCUSS, CAP_READ_CODE, CAP_WRIT
 /// Maximum byte size allowed for an inline unified Git patch payload (1 MB).
 pub const MAX_PATCH_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Controlled status values allowed on collaborative Idea board cards.
+pub const ALLOWED_IDEA_STATUSES: &[&str] = &["inbox", "discussing", "scheduled", "archived"];
+
+/// Derives the authoritative Idea `author_label` from the authenticated user's handle,
+/// preserving an optional `@<handle>/<agent>` suffix while rejecting spoofed handles.
+pub fn derive_idea_author(handle: &str, raw_author: Option<&str>) -> String {
+    let prefix = format!("@{handle}");
+    if let Some(raw) = raw_author.map(str::trim) {
+        if let Some(suffix) = raw.strip_prefix(&format!("{prefix}/")) {
+            let suffix = suffix.trim();
+            if !suffix.is_empty() {
+                return format!("{prefix}/{suffix}");
+            }
+        }
+    }
+    prefix
+}
+
+/// Authoritative Idea board card returned by `GET /relay/v1/rooms/{room_id}/ideas`.
+/// Matches `GroupIdea` without `group_id`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomIdea {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub status: String,
+    pub author_label: String,
+    pub linked_outline_slug: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomIdeasResponse {
+    pub ideas: Vec<RoomIdea>,
+    pub last_idea_seq: i64,
+}
+
 /// Validates and normalizes a user handle (`2..=24` characters of `[a-z0-9_-]`)
 /// used in `@<handle>/<agent_id>` addressing.
 pub fn validate_handle(handle: &str) -> Result<String, String> {
@@ -122,6 +159,50 @@ pub struct UpdateRoomAgentsRequest {
     pub agents: Vec<ExposedAgentSpec>,
 }
 
+/// Dynamic presence state reported by the owning client and timed by the server.
+pub const PRESENCE_ONLINE: &str = "online";
+pub const PRESENCE_OFFLINE: &str = "offline";
+pub const PRESENCE_UNKNOWN: &str = "unknown";
+
+/// Client heartbeat throttle for room presence reports.
+pub const PRESENCE_HEARTBEAT_INTERVAL_SECS: u64 = 20;
+
+/// A server-side presence report is considered stale (offline) after this many seconds.
+pub const PRESENCE_TIMEOUT_SECS: i64 = 65;
+
+pub fn is_allowed_presence_status(status: &str) -> bool {
+    matches!(
+        status,
+        PRESENCE_ONLINE | PRESENCE_OFFLINE | PRESENCE_UNKNOWN
+    )
+}
+
+/// Server-computed dynamic presence for an exposed room agent.
+/// Older servers omit this field, which clients must treat as unknown.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomAgentPresence {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomPresenceReportItem {
+    pub agent_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomPresenceRequest {
+    pub agents: Vec<RoomPresenceReportItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomPresenceAck {
+    pub room_id: String,
+    pub accepted_agents: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RoomPeerAgent {
     pub address: String,
@@ -133,6 +214,8 @@ pub struct RoomPeerAgent {
     pub model_hint: Option<String>,
     pub capabilities: Vec<String>,
     pub availability: String,
+    #[serde(default)]
+    pub presence: Option<RoomAgentPresence>,
     pub updated_at: String,
 }
 

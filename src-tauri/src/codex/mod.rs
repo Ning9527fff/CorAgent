@@ -246,6 +246,16 @@ impl Runtime {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("pending:{}", uuid::Uuid::new_v4()));
         let item_id = uuid::Uuid::new_v4().to_string();
+        // Only group-chat Codex turns negotiate the read-only query_messages tool.
+        let query_tool_enabled = role == "assignment"
+            && crate::collaboration::message_query::tool_enabled_for_conversation(&store, conversation_id);
+        let local_cutoff: i64 = connection
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM codex_messages WHERE conversation_id=?1",
+                [conversation_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let transaction = connection
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
@@ -271,6 +281,7 @@ impl Runtime {
         let db_path = store.path.clone();
         let conversation_owned = conversation_id.to_owned();
         let model_owned = model.to_owned();
+        let query_tool_owned = query_tool_enabled;
         let text_owned = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ctx) => format!("{ctx}\n\n---\n\n{text}"),
             None => text.to_owned(),
@@ -342,6 +353,7 @@ impl Runtime {
                         group_instructions.as_deref(),
                         ephemeral,
                         project_id.as_deref(),
+                        query_tool_owned,
                     );
                     let response = match client.request("thread/start", start_params) {
                         Ok(res) => res,
@@ -352,6 +364,7 @@ impl Runtime {
                                 group_instructions.as_deref(),
                                 false,
                                 None,
+                                query_tool_owned,
                             );
                             client.request("thread/start", fallback_params)?
                         }
@@ -393,9 +406,24 @@ impl Runtime {
                 if claimed != 1 {
                     return Err("Codex 启动状态已变更。".into());
                 }
-                if let Err(error) = client.request("turn/start", json!({"threadId":thread,"model":model_owned,"effort":effort,"serviceTierForTurn":tier,"input":turn_input})) {
-                    let _ = client.update_status(&thread, "interrupted", Some(&error));
-                    return Err(error);
+                let turn_response = match client.request("turn/start", json!({"threadId":thread,"model":model_owned,"effort":effort,"serviceTierForTurn":tier,"input":turn_input})) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let _ = client.update_status(&thread, "interrupted", Some(&error));
+                        return Err(error);
+                    }
+                };
+                if query_tool_owned {
+                    if let Some(turn_id) = turn_response["turn"]["id"].as_str() {
+                        crate::collaboration::message_query::register_turn_binding(
+                            &store.path,
+                            &conversation_owned,
+                            "codex",
+                            &thread,
+                            turn_id,
+                            local_cutoff,
+                        );
+                    }
                 }
                 Ok(())
             })();
@@ -793,6 +821,7 @@ fn build_thread_start_params(
     developer_instructions: Option<&str>,
     ephemeral: bool,
     project_id: Option<&str>,
+    include_query_tool: bool,
 ) -> Value {
     let mut params = json!({
         "cwd": cwd,
@@ -806,6 +835,12 @@ fn build_thread_start_params(
             obj.insert("ephemeral".into(), json!(true));
         } else if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
             obj.insert("projectId".into(), json!(pid));
+        }
+        if include_query_tool {
+            obj.insert(
+                "dynamicTools".into(),
+                json!([crate::collaboration::message_query::tool_spec()]),
+            );
         }
     }
     params
@@ -933,17 +968,22 @@ mod ephemeral_routing_tests {
 
     #[test]
     fn builds_codex_thread_start_params_for_ephemeral_and_persistent_sessions() {
-        let eph = build_thread_start_params("/tmp/work", "gpt-5", None, true, Some("proj-1"));
+        let eph = build_thread_start_params("/tmp/work", "gpt-5", None, true, Some("proj-1"), false);
         assert_eq!(eph["ephemeral"], json!(true));
         assert!(eph.get("projectId").is_none());
 
-        let proj = build_thread_start_params("/tmp/work", "gpt-5", None, false, Some("proj-1"));
+        let proj = build_thread_start_params("/tmp/work", "gpt-5", None, false, Some("proj-1"), false);
         assert!(proj.get("ephemeral").is_none());
         assert_eq!(proj["projectId"], json!("proj-1"));
 
-        let personal = build_thread_start_params("/tmp/work", "gpt-5", None, false, None);
+        let personal = build_thread_start_params("/tmp/work", "gpt-5", None, false, None, false);
         assert!(personal.get("ephemeral").is_none());
         assert!(personal.get("projectId").is_none());
+        assert!(personal.get("dynamicTools").is_none());
+
+        let group = build_thread_start_params("/tmp/work", "gpt-5", None, true, None, true);
+        assert_eq!(group["dynamicTools"][0]["name"], json!("query_messages"));
+        assert_eq!(group["dynamicTools"][0]["type"], json!("function"));
     }
 
     #[test]

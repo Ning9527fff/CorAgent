@@ -1,4 +1,36 @@
 import { agentName, agents, providerKind } from "./api";
+/** 共享房间的寻址目录；`peers` 可含自己账号挂载的地址。 */
+export interface MentionRoom {
+  my_handle: string;
+  peers: { address: string; handle: string; agent_id: string }[];
+}
+
+interface RoomAddress {
+  length: number;
+  local?: string;
+  remote?: string;
+  invalid?: string;
+}
+
+// `rest` 以 `@` 开头；`@handle/agent` 指向房间时整体识别，规则与后端一致。
+function roomAddress(rest: string, targets: MentionTarget[], room?: MentionRoom | null): RoomAddress | null {
+  if (!room) return null;
+  const match = rest.match(/^@([a-z0-9_-]+)\/([a-z0-9_-]+)(?!\/)/i);
+  if (!match) return null;
+  const [token, handle, agent] = match;
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const own = same(handle, room.my_handle);
+  const knownHandle = own || room.peers.some(p => same(p.handle, handle));
+  const looksLikeAgent = targets.some(t => same(t.agentId, agent)) || room.peers.some(p => same(p.agent_id, agent));
+  if (!knownHandle && !(looksLikeAgent && !targets.some(t => same(t.label, handle)))) return null;
+  if (own) {
+    const local = targets.find(t => same(t.agentId, agent))?.agentId;
+    return { length: token.length, local, invalid: local ? undefined : token.slice(1) };
+  }
+  const peer = room.peers.find(p => same(p.address, token));
+  return { length: token.length, remote: peer?.address, invalid: peer ? undefined : token.toLowerCase() };
+}
+
 export interface MentionSegment {
   text: string;
   agentId?: string;
@@ -79,10 +111,10 @@ export function activeMention(text: string, cursor: number) {
   return match ? { start: cursor - match[1].length - 1, query: match[1].toLowerCase() } : null;
 }
 
-export function mentionSegments(text: string, members: string[]): { segments: MentionSegment[]; matched: string[] } {
+export function mentionSegments(text: string, members: string[], room?: MentionRoom | null): { segments: MentionSegment[]; matched: string[] } {
   if (!text) return { segments: [], matched: [] };
   const targets = [...mentionTargets(members)].sort((a, b) => b.label.length - a.label.length);
-  if (!targets.length) return { segments: [{ text }], matched: [] };
+  if (!targets.length && !room) return { segments: [{ text }], matched: [] };
 
   const segments: MentionSegment[] = [];
   const matched: string[] = [];
@@ -123,6 +155,19 @@ export function mentionSegments(text: string, members: string[]): { segments: Me
         continue;
       }
       if (inline !== null || raw[cursor] !== "@" || /[a-z0-9_@\\]/i.test(raw[cursor - 1] ?? "")) continue;
+      const address = roomAddress(raw.slice(cursor), targets, room);
+      if (address) {
+        const id = address.remote ?? address.local;
+        if (id) {
+          if (cursor > plainStart) pushPlain(raw.slice(plainStart, cursor));
+          const local = targets.find(t => t.agentId === address.local);
+          segments.push({ text: raw.slice(cursor, cursor + address.length), agentId: id, provider: local?.provider ?? "remote" });
+          if (!matched.includes(id)) matched.push(id);
+          plainStart = cursor + address.length;
+        }
+        cursor += address.length - 1;
+        continue;
+      }
       const target = targets.find(t =>
         raw.slice(cursor + 1, cursor + 1 + t.label.length).toLowerCase() === t.label.toLowerCase() &&
         !/[a-z0-9_-]/i.test(raw[cursor + 1 + t.label.length] ?? ""),
@@ -149,9 +194,12 @@ export function insertMention(text: string, start: number, end: number, name: st
   return { text: prefix + insertion + text.slice(end), cursor: from + insertion.length };
 }
 
-export function messageRecipients(text: string, members: string[], fallback?: string | string[]) {
+/** 一次扫描得到本机点名、远端地址和无法投递的地址。 */
+export function scanMentions(text: string, members: string[], room?: MentionRoom | null) {
   const targets = mentionTargets(members);
   const named: string[] = [];
+  const remote: string[] = [];
+  const invalid: string[] = [];
   let fence: { marker: string; length: number } | null = null;
   let inline: number | null = null;
   const quotes: string[] = [];
@@ -181,6 +229,14 @@ export function messageRecipients(text: string, members: string[], fallback?: st
         continue;
       }
       if (inline !== null || line[cursor] !== "@" || /[a-z0-9_@\\]/i.test(line[cursor - 1] ?? "")) continue;
+      const address = roomAddress(line.slice(cursor), targets, room);
+      if (address) {
+        if (address.local && !named.includes(address.local)) named.push(address.local);
+        if (address.remote && !remote.includes(address.remote)) remote.push(address.remote);
+        if (address.invalid) invalid.push(address.invalid);
+        cursor += address.length - 1;
+        continue;
+      }
       for (const target of targets) {
         const prefix = `@${target.label}`;
         if (
@@ -193,7 +249,13 @@ export function messageRecipients(text: string, members: string[], fallback?: st
       }
     }
   }
-  if (named.length) return named;
+  return { local: named, remote, invalid };
+}
+
+/** 本机收件人；消息只点名远端时为空，不触发默认成员。 */
+export function messageRecipients(text: string, members: string[], fallback?: string | string[], room?: MentionRoom | null) {
+  const { local, remote } = scanMentions(text, members, room);
+  if (local.length || remote.length) return local;
   const kept = [fallback ?? []].flat().flatMap(value => value.split(",")).filter(id => members.includes(id));
   if (kept.length) return kept;
   return members.slice(0, 1);

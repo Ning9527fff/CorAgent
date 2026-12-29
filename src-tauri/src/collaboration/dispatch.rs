@@ -151,7 +151,7 @@ pub(crate) fn parse_dispatch_blocks_detailed(text: &str) -> (Vec<RawDispatchRequ
                 .get("mode")
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| matches!(s.as_str(), "write" | "read_only" | "readonly" | "read-only"));
+                .filter(|s| matches!(s.as_str(), "write" | "read_only" | "readonly" | "read-only" | "discuss"));
             requests.push(RawDispatchRequest {
                 to: raw_to.to_string(),
                 instruction: instruction.to_string(),
@@ -218,6 +218,16 @@ fn resolve_dispatch_target(
         return Ok(None);
     }
     let members = store.group(group)?.members;
+    // 完整远端地址只按房间目录解析，不能退化成本机同名成员。
+    if trimmed.contains('/') {
+        let address = format!("@{trimmed}");
+        let scanned = scanned_mentions(store, group, &address)?;
+        return Ok(scanned
+            .remote
+            .into_iter()
+            .next()
+            .or_else(|| scanned.local.into_iter().next()));
+    }
     if let Some(exact) = members.iter().find(|id| id.eq_ignore_ascii_case(trimmed)) {
         return Ok(Some(exact.clone()));
     }
@@ -235,7 +245,7 @@ fn parse_dispatches(
     let mut requests = Vec::new();
     for raw in raw_requests {
         let Some(to) = resolve_dispatch_target(store, group, &raw.to)? else {
-            errors.push(format!("目标 {} 不是本群成员", raw.to));
+            errors.push(format!("目标 {} 不是本群成员或房间内可用地址", raw.to));
             continue;
         };
         requests.push(DispatchRequest {
@@ -272,7 +282,7 @@ pub(super) fn dispatch_round_count(
 ) -> Result<u32, String> {
     connection
         .query_row(
-            "SELECT COUNT(DISTINCT message_id)
+            "SELECT COUNT(*) FROM (SELECT message_id
              FROM group_task_inputs
              WHERE task_id=?1
                AND generation=(SELECT generation FROM group_tasks WHERE id=?1)
@@ -282,7 +292,13 @@ pub(super) fn dispatch_round_count(
                AND message_id NOT LIKE 'batch-receipt:%'
                AND message_id NOT LIKE 'closing:%'
                AND text NOT LIKE '【执行/讨论回执】%'
-               AND id>COALESCE((SELECT MAX(id) FROM group_task_inputs WHERE task_id=?1 AND generation=(SELECT generation FROM group_tasks WHERE id=?1) AND source_agent='user' AND status!='cancelled'),0)",
+               AND id>COALESCE((SELECT MAX(id) FROM group_task_inputs WHERE task_id=?1 AND generation=(SELECT generation FROM group_tasks WHERE id=?1) AND source_agent='user' AND status!='cancelled'),0)
+             UNION
+             SELECT message_id FROM group_remote_dispatches
+             WHERE task_id=?1
+               AND generation=(SELECT generation FROM group_tasks WHERE id=?1)
+               AND status!='cancelled'
+               AND after_input_id>=COALESCE((SELECT MAX(id) FROM group_task_inputs WHERE task_id=?1 AND generation=(SELECT generation FROM group_tasks WHERE id=?1) AND source_agent='user' AND status!='cancelled'),0))",
             [task_id],
             |r| r.get(0),
         )
@@ -678,6 +694,16 @@ fn has_pending_descendants(
         .map_err(|e| e.to_string())?;
 
     while let Some(parent_id) = queue.pop_front() {
+        let remote_pending: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_remote_dispatches WHERE task_id=?1 AND parent_input_id=?2 AND return_to_sender=1 AND continued=0 AND status!='cancelled')",
+                params![task_id, parent_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if remote_pending {
+            return Ok(true);
+        }
         let children: Vec<(i64, String, String, Option<String>)> = stmt
             .query_map(params![task_id, parent_id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -783,7 +809,7 @@ fn sibling_reply_and_tools(
             .map_err(|e| e.to_string())?,
         None => connection
             .query_row(
-                "SELECT item_id, text FROM codex_messages WHERE conversation_id=?1 AND sequence>?2 AND agent=?3 AND role='assistant' ORDER BY sequence DESC LIMIT 1",
+                "SELECT item_id, text FROM codex_messages WHERE conversation_id=?1 AND sequence>?2 AND agent=?3 AND role='assistant' AND item_id NOT LIKE 'relay-reply-%' ORDER BY sequence DESC LIMIT 1",
                 params![conversation_id, seq_start, agent],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1082,6 +1108,20 @@ pub(super) fn flush_batch_receipt_after_failure(store: &Store, current: &Task) -
     Ok(())
 }
 
+fn current_workspace(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<Option<String>, String> {
+    let root: Option<String> = connection
+        .query_row(
+            "SELECT workspace_path FROM group_tasks WHERE id=?1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(root.filter(|root| root.len() > 1))
+}
+
 pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String> {
     let mut connection = store.connect()?;
     let latest_task = task(store, &current.id)?;
@@ -1148,11 +1188,37 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
             .map(|input| input.id);
         // Phase 1: validate all targets and models before opening a write transaction.
         let mut prepared = Vec::new();
+        let mut prepared_remote = Vec::new();
         let mut has_write_mode = false;
+        let room = crate::relay_client::room_directory(store, &current.conversation_id)?;
         for dispatch in dispatches
             .into_iter()
             .filter(|d| d.to != current.current_agent)
         {
+            if dispatch.to.starts_with('@') {
+                let target = room
+                    .as_ref()
+                    .filter(|room| !room.my_handle.is_empty())
+                    .ok_or_else(|| "尚未登录共享房间，无法跨端委派。".to_owned())
+                    .and_then(|room| remote::find_peer(room, &dispatch.to))
+                    .and_then(|peer| {
+                        remote::pick_mode(peer, dispatch.mode.as_deref())
+                            .map(|mode| (peer.address.clone(), mode))
+                    });
+                match target {
+                    Ok((address, mode)) => {
+                        has_write_mode |= mode == "write";
+                        // 本机工作区路径不随任务发出。
+                        let instruction = match current_workspace(&connection, &current.id)? {
+                            Some(root) => dispatch.instruction.replace(&root, "<工作区>"),
+                            None => dispatch.instruction,
+                        };
+                        prepared_remote.push((address, mode, instruction, dispatch.return_to_sender));
+                    }
+                    Err(err) => dispatch_errors.push(err),
+                }
+                continue;
+            }
             if let Err(err) = store.validate_group_target(&current.conversation_id, &dispatch.to) {
                 dispatch_errors.push(err);
                 continue;
@@ -1200,7 +1266,7 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
             )?;
             return Ok(());
         }
-        if prepared.is_empty() {
+        if prepared.is_empty() && prepared_remote.is_empty() {
             return Ok(());
         }
         if has_write_mode {
@@ -1234,6 +1300,26 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
                 params![current.id, source, to, model, handoff, current.current_agent, current.generation, parent_input_id],
             )
             .map_err(|e| e.to_string())?;
+        }
+        if let Some(room) = room.as_ref() {
+            for (address, mode, instruction, return_to_sender) in &prepared_remote {
+                remote::insert(
+                    &tx,
+                    room,
+                    &remote::NewDispatch {
+                        conversation_id: &current.conversation_id,
+                        task_id: Some(&current.id),
+                        message_id: &source,
+                        source_agent: &current.current_agent,
+                        target_address: address,
+                        mode,
+                        instruction,
+                        return_to_sender: *return_to_sender,
+                        generation: current.generation,
+                        parent_input_id: parent_logical_id.filter(|_| *return_to_sender),
+                    },
+                )?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         return Ok(());

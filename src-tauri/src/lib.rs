@@ -46,6 +46,7 @@ mod images;
 mod lifecycle;
 #[cfg(feature = "desktop")]
 mod local_files;
+pub mod message_query;
 #[cfg(feature = "desktop")]
 mod model_defaults;
 #[cfg(feature = "desktop")]
@@ -56,6 +57,8 @@ mod notifications;
 mod notifications_macos;
 #[cfg(feature = "desktop")]
 mod pairing;
+#[cfg(feature = "desktop")]
+mod presence;
 #[cfg(feature = "desktop")]
 mod private_sessions;
 #[cfg(feature = "desktop")]
@@ -213,6 +216,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             agent_commands::agent_list,
+            agent_commands::agent_presence_list,
             agent_commands::agent_auto_discover,
             agent_commands::agent_probe,
             agent_commands::agent_send,

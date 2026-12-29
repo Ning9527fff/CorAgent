@@ -1,10 +1,12 @@
-use super::store::{require_room_member, ApiError, RelayStore};
+use super::store::{now_epoch, require_room_member, ApiError, RelayStore};
 use crate::relay_protocol::{
-    normalize_capabilities, validate_handle, CodePatchPayload, CompleteEnvelopeRequest,
-    CreateRoomRequest, ExposedAgentSpec, JoinRoomRequest, LoginRequest, PublishEventRequest,
-    RegisterRequest, RelayEnvelope, RoomEvent, RoomMemberView, RoomPeerAgent, RoomRosterResponse,
-    SendEnvelopeRequest, UpdateRoomAgentsRequest, UserProfile, CAP_DISCUSS, CAP_READ_CODE,
-    CAP_REVIEW, CAP_WRITE_CODE, MAX_PATCH_TEXT_BYTES,
+    derive_idea_author, normalize_capabilities, validate_handle, CodePatchPayload,
+    CompleteEnvelopeRequest, CreateRoomRequest, ExposedAgentSpec, JoinRoomRequest, LoginRequest,
+    PublishEventRequest, RegisterRequest, RelayEnvelope, RoomEvent, RoomIdea, RoomIdeasResponse,
+    is_allowed_presence_status, RoomAgentPresence, RoomMemberView, RoomPeerAgent,
+    RoomPresenceAck, RoomPresenceRequest, RoomRosterResponse, SendEnvelopeRequest,
+    UpdateRoomAgentsRequest, UserProfile, ALLOWED_IDEA_STATUSES, CAP_DISCUSS, CAP_READ_CODE,
+    CAP_REVIEW, CAP_WRITE_CODE, MAX_PATCH_TEXT_BYTES, PRESENCE_OFFLINE, PRESENCE_TIMEOUT_SECS,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
@@ -32,12 +34,25 @@ pub fn build_router(store: RelayStore) -> Router {
         .route("/relay/v1/rooms/{room_id}/agents", put(room_agents_put))
         .route("/relay/v1/rooms/{room_id}/roster", get(room_roster_get))
         .route(
+            "/relay/v1/rooms/{room_id}/presence",
+            post(room_presence_post),
+        )
+        .route("/relay/v1/rooms/{room_id}/ideas", get(room_ideas_get))
+        .route(
             "/relay/v1/rooms/{room_id}/events",
             post(room_events_publish).get(room_events_list),
         )
         .route(
+            "/relay/v1/rooms/{room_id}/messages/query",
+            post(room_messages_query),
+        )
+        .route(
             "/relay/v1/rooms/{room_id}/envelopes",
             post(room_envelopes_send).get(room_envelopes_list),
+        )
+        .route(
+            "/relay/v1/rooms/{room_id}/envelopes/{id}",
+            get(room_envelope_get),
         )
         .route(
             "/relay/v1/rooms/{room_id}/envelopes/claim",
@@ -299,6 +314,65 @@ async fn room_agents_put(
     .await
 }
 
+/// Derives server-timed presence from the stored report and its observation epoch.
+/// Rows never reported by a current client have `None`, which clients show as unknown.
+fn resolve_presence(
+    status: Option<&str>,
+    last_seen_epoch: Option<i64>,
+    now: i64,
+) -> Option<RoomAgentPresence> {
+    let status = status?;
+    if status == PRESENCE_OFFLINE {
+        return Some(RoomAgentPresence {
+            status: PRESENCE_OFFLINE.to_owned(),
+            last_seen_at: None,
+        });
+    }
+    let elapsed = last_seen_epoch.map(|seen| now - seen);
+    let fresh = elapsed.is_some_and(|secs| secs <= PRESENCE_TIMEOUT_SECS);
+    let resolved = if status == "online" && fresh {
+        "online"
+    } else if status == "unknown" {
+        "unknown"
+    } else if status != "online" {
+        status
+    } else {
+        PRESENCE_OFFLINE
+    };
+    Some(RoomAgentPresence {
+        status: resolved.to_owned(),
+        last_seen_at: last_seen_epoch.map(format_epoch_utc),
+    })
+}
+
+fn format_epoch_utc(epoch: i64) -> String {
+    // SQLite renders the canonical timestamp; fall back to the epoch value if unavailable.
+    let whole = epoch.max(0);
+    let days = whole.div_euclid(86_400);
+    let rem = whole.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Converts days since the Unix epoch into a Gregorian calendar date.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn query_room_agents(
     conn: &rusqlite::Connection,
     room_id: &str,
@@ -308,7 +382,10 @@ fn query_room_agents(
         .prepare(
             "SELECT u.handle, u.display_name, a.agent_id, a.display_name,
                     a.provider_kind, a.model_hint, a.capabilities_json,
-                    a.availability, a.updated_at
+                    a.availability, a.updated_at,
+                    a.presence_status,
+                    CASE WHEN a.presence_last_seen_at IS NULL THEN NULL
+                         ELSE CAST(strftime('%s', a.presence_last_seen_at) AS INTEGER) END
              FROM relay_room_agents a
              JOIN relay_room_members m ON m.room_id = a.room_id AND m.user_id = a.user_id
              JOIN relay_users u ON u.user_id = a.user_id
@@ -316,12 +393,15 @@ fn query_room_agents(
              ORDER BY u.handle ASC, a.agent_id ASC",
         )
         .map_err(ApiError::internal)?;
+    let now = now_epoch();
     let rows = stmt
         .query_map(params![room_id, only_user_id], |r| {
             let handle: String = r.get(0)?;
             let agent_id: String = r.get(2)?;
             let caps_raw: String = r.get(6)?;
             let capabilities: Vec<String> = serde_json::from_str(&caps_raw).unwrap_or_default();
+            let presence_status: Option<String> = r.get(9)?;
+            let presence_seen: Option<i64> = r.get(10)?;
             Ok(RoomPeerAgent {
                 address: format!("@{handle}/{agent_id}"),
                 handle,
@@ -332,6 +412,7 @@ fn query_room_agents(
                 model_hint: r.get(5)?,
                 capabilities,
                 availability: r.get(7)?,
+                presence: resolve_presence(presence_status.as_deref(), presence_seen, now),
                 updated_at: r.get(8)?,
             })
         })
@@ -387,6 +468,254 @@ async fn room_roster_get(
     .await
 }
 
+/// Accepts a heartbeat / status change for agents exposed by the authenticated
+/// member in this room. Only mounted agents of the caller are updated; the server
+/// owns the clock used for the offline timeout.
+async fn room_presence_post(
+    State(store): State<RelayStore>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RoomPresenceRequest>,
+) -> Result<Json<RoomPresenceAck>, ApiError> {
+    let token = extract_bearer_token(&headers)?;
+    run_db(move || {
+        let user = store.authenticate(&token)?;
+        if req.agents.len() > 64 {
+            return Err(ApiError::bad_request("单次最多上报 64 个 Agent 状态。"));
+        }
+        let mut prepared: Vec<(String, String)> = Vec::with_capacity(req.agents.len());
+        for item in req.agents {
+            let agent_id = validate_agent_id(&item.agent_id)?;
+            let status = item.status.trim();
+            if !is_allowed_presence_status(status) {
+                return Err(ApiError::bad_request(format!(
+                    "不支持的在线状态：{status}。"
+                )));
+            }
+            prepared.push((agent_id, status.to_owned()));
+        }
+        let mut conn = store.connect()?;
+        require_room_member(&conn, &room_id, &user.user_id)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(ApiError::internal)?;
+        let mut accepted_agents = Vec::new();
+        for (agent_id, status) in prepared {
+            let changed = if status == "online" {
+                tx.execute(
+                    "UPDATE relay_room_agents
+                     SET presence_status = 'online',
+                         presence_last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE room_id = ?1 AND user_id = ?2 AND agent_id = ?3",
+                    params![&room_id, &user.user_id, &agent_id],
+                )
+                .map_err(ApiError::internal)?
+            } else {
+                tx.execute(
+                    "UPDATE relay_room_agents
+                     SET presence_status = ?4, presence_last_seen_at = NULL
+                     WHERE room_id = ?1 AND user_id = ?2 AND agent_id = ?3",
+                    params![&room_id, &user.user_id, &agent_id, &status],
+                )
+                .map_err(ApiError::internal)?
+            };
+            if changed > 0 {
+                accepted_agents.push(agent_id);
+            }
+        }
+        tx.commit().map_err(ApiError::internal)?;
+        Ok(RoomPresenceAck {
+            room_id,
+            accepted_agents,
+        })
+    })
+    .await
+}
+
+async fn room_ideas_get(
+    State(store): State<RelayStore>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<RoomIdeasResponse>, ApiError> {
+    let token = extract_bearer_token(&headers)?;
+    run_db(move || {
+        let user = store.authenticate(&token)?;
+        let conn = store.connect()?;
+        require_room_member(&conn, &room_id, &user.user_id)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, event_type, actor_handle, payload_json, created_at
+                 FROM relay_events
+                 WHERE room_id = ?1 AND event_type IN ('idea_upsert', 'idea_delete')
+                 ORDER BY seq ASC",
+            )
+            .map_err(ApiError::internal)?;
+        let rows = stmt
+            .query_map(params![&room_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(ApiError::internal)?;
+
+        let mut last_idea_seq: i64 = 0;
+        let mut board: HashMap<String, (i64, RoomIdea)> = HashMap::new();
+        for row in rows {
+            let (seq, event_type, actor_handle, raw_payload, created_at) =
+                row.map_err(ApiError::internal)?;
+            if seq > last_idea_seq {
+                last_idea_seq = seq;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_payload) else {
+                continue;
+            };
+            let Some(id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            match event_type.as_str() {
+                "idea_delete" => {
+                    board.remove(id);
+                }
+                "idea_upsert" => {
+                    let Some(title) = obj
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let summary = obj
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let raw_status = obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let status = if ALLOWED_IDEA_STATUSES.contains(&raw_status) {
+                        raw_status
+                    } else {
+                        "inbox"
+                    }
+                    .to_owned();
+                    let raw_author = obj.get("author_label").and_then(Value::as_str);
+                    let author_label = derive_idea_author(&actor_handle, raw_author);
+                    let linked_outline_slug = obj
+                        .get("linked_outline_slug")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    board.insert(
+                        id.to_owned(),
+                        (
+                            seq,
+                            RoomIdea {
+                                id: id.to_owned(),
+                                title: title.to_owned(),
+                                summary,
+                                status,
+                                author_label,
+                                linked_outline_slug,
+                                updated_at: created_at,
+                            },
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let mut entries: Vec<(i64, RoomIdea)> = board.into_values().collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        let ideas = entries.into_iter().map(|(_, idea)| idea).collect();
+        Ok(RoomIdeasResponse {
+            ideas,
+            last_idea_seq,
+        })
+    })
+    .await
+}
+
+fn normalize_idea_event_payload(
+    event_type: &str,
+    actor_handle: &str,
+    payload: &Value,
+) -> Result<Value, ApiError> {
+    let Some(obj) = payload.as_object() else {
+        return Err(ApiError::bad_request("Idea 事件载荷必须是 JSON 对象。"));
+    };
+    let id = match obj.get("id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err(ApiError::bad_request("Idea id 必须为非空字符串。")),
+    };
+    if event_type == "idea_delete" {
+        return Ok(json!({ "id": id }));
+    }
+    let title = match obj.get("title") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        _ => return Err(ApiError::bad_request("Idea 标题必须为非空字符串。")),
+    };
+    let status = match obj.get("status") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !ALLOWED_IDEA_STATUSES.contains(&trimmed) {
+                return Err(ApiError::bad_request(
+                    "Idea 状态仅支持 inbox、discussing、scheduled 或 archived。",
+                ));
+            }
+            trimmed.to_owned()
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "Idea 状态必须为 inbox、discussing、scheduled 或 archived。",
+            ))
+        }
+    };
+    let summary = match obj.get("summary") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err(ApiError::bad_request("Idea summary 必须为字符串。")),
+    };
+    let linked_outline_slug = match obj.get("linked_outline_slug") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "Idea linked_outline_slug 必须为字符串或 null。",
+            ))
+        }
+    };
+    let raw_author = match obj.get("author_label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(ApiError::bad_request("Idea author_label 必须为字符串。")),
+    };
+    let author_label = derive_idea_author(actor_handle, raw_author);
+    Ok(json!({
+        "id": id,
+        "title": title,
+        "summary": summary,
+        "status": status,
+        "author_label": author_label,
+        "linked_outline_slug": linked_outline_slug,
+    }))
+}
+
 async fn room_events_publish(
     State(store): State<RelayStore>,
     Path(room_id): Path<String>,
@@ -406,7 +735,13 @@ async fn room_events_publish(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let payload_json = serde_json::to_string(&req.payload).map_err(ApiError::internal)?;
+        let normalized_payload = if matches!(event_type.as_str(), "idea_upsert" | "idea_delete") {
+            normalize_idea_event_payload(&event_type, &user.handle, &req.payload)?
+        } else {
+            req.payload
+        };
+        let payload_json =
+            serde_json::to_string(&normalized_payload).map_err(ApiError::internal)?;
 
         let mut conn = store.connect()?;
         let role = require_room_member(&conn, &room_id, &user.user_id)?;
@@ -495,6 +830,23 @@ async fn room_events_list(
             out.push(item.map_err(ApiError::internal)?);
         }
         Ok(out)
+    })
+    .await
+}
+
+async fn room_messages_query(
+    State(store): State<RelayStore>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<crate::message_query::RelayMessageQueryRequest>,
+) -> Result<Json<crate::message_query::MessageQueryResult>, ApiError> {
+    let token = extract_bearer_token(&headers)?;
+    run_db(move || {
+        let user = store.authenticate(&token)?;
+        let conn = store.connect()?;
+        // Membership is re-checked on every query; revoked members stop here.
+        require_room_member(&conn, &room_id, &user.user_id)?;
+        super::store::query_room_messages(&conn, &room_id, req)
     })
     .await
 }
@@ -662,6 +1014,33 @@ async fn room_envelopes_list(
             out.push(item.map_err(ApiError::internal)?);
         }
         Ok(out)
+    })
+    .await
+}
+
+// 按房间与 ID 联合查询：缺失与跨房间的 ID 同样返回 404（ADR 0016）。
+async fn room_envelope_get(
+    State(store): State<RelayStore>,
+    Path((room_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<RelayEnvelope>, ApiError> {
+    let token = extract_bearer_token(&headers)?;
+    run_db(move || {
+        let user = store.authenticate(&token)?;
+        let conn = store.connect()?;
+        require_room_member(&conn, &room_id, &user.user_id)?;
+        conn.query_row(
+            "SELECT id, room_id, from_handle, from_agent, to_handle, to_agent,
+                    kind, mode, title, context_slice_json, reply_to_envelope_id,
+                    result_summary, patch_json, status, created_at, updated_at
+             FROM relay_envelopes
+             WHERE room_id = ?1 AND id = ?2",
+            params![&room_id, &id],
+            map_envelope_row,
+        )
+        .optional()
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("目标信封不存在。"))
     })
     .await
 }

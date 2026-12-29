@@ -1,8 +1,10 @@
 use super::store::normalize_server_url;
+use crate::message_query::{MessageQueryResult, RelayMessageQueryRequest};
 use crate::relay_protocol::{
     AuthResponse, CompleteEnvelopeRequest, CreateRoomRequest, JoinRoomRequest, LoginRequest,
-    PublishEventRequest, RegisterRequest, RelayEnvelope, RoomEvent, RoomPeerAgent,
-    RoomRosterResponse, RoomSummary, SendEnvelopeRequest, UpdateRoomAgentsRequest,
+    PublishEventRequest, RegisterRequest, RelayEnvelope, RoomEvent, RoomIdeasResponse,
+    RoomPeerAgent, RoomPresenceAck, RoomPresenceRequest, RoomRosterResponse, RoomSummary,
+    SendEnvelopeRequest, UpdateRoomAgentsRequest,
 };
 use reqwest::Method;
 use serde::{de::DeserializeOwned, Serialize};
@@ -30,8 +32,18 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
+/// Failure classes for the read-only message query endpoint so callers can stop
+/// on auth/unsupported servers and only degrade when the network is unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelayQueryError {
+    Auth(String),
+    Unsupported(String),
+    Offline(String),
+    Rejected(String),
+}
+
 #[derive(Clone)]
-pub(super) enum RelayTransport {
+pub(crate) enum RelayTransport {
     Reqwest(&'static reqwest::Client),
     #[cfg(test)]
     Memory(tokio::sync::mpsc::Sender<tokio::io::DuplexStream>),
@@ -197,6 +209,19 @@ impl RelayTransport {
             .await
     }
 
+    pub async fn post_room_presence(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+        req: &RoomPresenceRequest,
+    ) -> Result<RoomPresenceAck, String> {
+        let safe_room_id = validate_room_segment(room_id)?;
+        let path = format!("/relay/v1/rooms/{safe_room_id}/presence");
+        self.send_json(Method::POST, server_url, &path, Some(token), Some(req))
+            .await
+    }
+
     pub async fn get_room_roster(
         &self,
         server_url: &str,
@@ -207,6 +232,30 @@ impl RelayTransport {
         let path = format!("/relay/v1/rooms/{safe_room_id}/roster");
         self.send_json::<(), RoomRosterResponse>(Method::GET, server_url, &path, Some(token), None)
             .await
+    }
+
+    pub async fn get_room_ideas(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+    ) -> Result<RoomIdeasResponse, String> {
+        let safe_room_id = validate_room_segment(room_id)?;
+        let path = format!("/relay/v1/rooms/{safe_room_id}/ideas");
+        let (status, bytes) = self
+            .request_raw(Method::GET, server_url, &path, Some(token), None)
+            .await?;
+        if status == 404 {
+            return Err(
+                "当前 Relay 服务版本过旧，不支持团队看板快照接口（GET /ideas），请升级 Relay 服务。"
+                    .into(),
+            );
+        }
+        if !(200..300).contains(&status) {
+            return Err(extract_error_message(status, &bytes));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| "解析 Relay 服务返回的团队看板数据失败。".to_owned())
     }
 
     pub async fn publish_room_event(
@@ -237,6 +286,40 @@ impl RelayTransport {
             .await
     }
 
+    pub async fn query_room_messages(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+        req: &RelayMessageQueryRequest,
+    ) -> Result<MessageQueryResult, RelayQueryError> {
+        let safe_room_id =
+            validate_room_segment(room_id).map_err(|e| RelayQueryError::Rejected(e))?;
+        let path = format!("/relay/v1/rooms/{safe_room_id}/messages/query");
+        let encoded = serde_json::to_vec(req)
+            .map_err(|e| RelayQueryError::Rejected(e.to_string()))?;
+        let (status, bytes) = self
+            .request_raw(Method::POST, server_url, &path, Some(token), Some(encoded))
+            .await
+            .map_err(RelayQueryError::Offline)?;
+        if (200..300).contains(&status) {
+            return serde_json::from_slice(&bytes).map_err(|_| {
+                RelayQueryError::Unsupported(
+                    "当前 Relay 服务不支持消息查询，请升级 Relay 服务。".into(),
+                )
+            });
+        }
+        match status {
+            401 | 403 => Err(RelayQueryError::Auth(extract_error_message(status, &bytes))),
+            404 | 405 | 501 => Err(RelayQueryError::Unsupported(
+                "当前 Relay 服务版本不支持消息查询，请升级 Relay 服务。".into(),
+            )),
+            _ => Err(RelayQueryError::Rejected(extract_error_message(
+                status, &bytes,
+            ))),
+        }
+    }
+
     pub async fn send_envelope(
         &self,
         server_url: &str,
@@ -261,11 +344,25 @@ impl RelayTransport {
         let path = match status.map(str::trim).filter(|s| !s.is_empty()) {
             Some(st) => {
                 let safe_st = validate_room_segment(st)?;
-                format!("/relay/v1/rooms/{safe_room_id}/envelopes?status={safe_st}&limit=200")
+                format!("/relay/v1/rooms/{safe_room_id}/envelopes?status={safe_st}&limit=500")
             }
-            None => format!("/relay/v1/rooms/{safe_room_id}/envelopes?limit=200"),
+            None => format!("/relay/v1/rooms/{safe_room_id}/envelopes?limit=500"),
         };
         self.send_json::<(), Vec<RelayEnvelope>>(Method::GET, server_url, &path, Some(token), None)
+            .await
+    }
+
+    pub async fn get_envelope(
+        &self,
+        server_url: &str,
+        token: &str,
+        room_id: &str,
+        envelope_id: &str,
+    ) -> Result<RelayEnvelope, String> {
+        let safe_room_id = validate_room_segment(room_id)?;
+        let safe_env_id = validate_room_segment(envelope_id)?;
+        let path = format!("/relay/v1/rooms/{safe_room_id}/envelopes/{safe_env_id}");
+        self.send_json::<(), RelayEnvelope>(Method::GET, server_url, &path, Some(token), None)
             .await
     }
 

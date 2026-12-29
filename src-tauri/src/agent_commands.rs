@@ -10,6 +10,19 @@ pub fn agent_list(store: tauri::State<'_, Store>) -> Result<Vec<agents::Agent>, 
 }
 
 #[tauri::command]
+pub async fn agent_presence_list(
+    app: tauri::AppHandle,
+    group_id: Option<String>,
+) -> Result<Vec<crate::presence::LocalAgentPresence>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Store>();
+        crate::presence::local_presence_list(&store, group_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn agent_auto_discover(
     app: tauri::AppHandle,
     auto_enable: Option<bool>,
@@ -523,6 +536,7 @@ pub async fn agent_group_send(
     tiers: BTreeMap<String, String>,
     text: String,
     wiki_refs: Option<Vec<crate::wiki::ExplicitWikiRef>>,
+    remote_modes: Option<BTreeMap<String, String>>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let gate = app.state::<crate::deepseek::ExecutionGate>();
@@ -564,6 +578,7 @@ pub async fn agent_group_send(
             &text,
             &models,
             wiki_refs.as_deref(),
+            &remote_modes.unwrap_or_default(),
         )?;
         crate::events::emit_conversation_sync(&group_id);
         Ok(result)

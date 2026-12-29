@@ -285,7 +285,7 @@ impl Store {
                 tx.execute(&format!("DELETE FROM {table} WHERE task_id IN (SELECT id FROM group_tasks WHERE conversation_id=?1)"), [conversation])
                     .map_err(|e| e.to_string())?;
             }
-            for table in ["group_tasks", "group_message_summaries", "codex_messages", "reasoning_preferences", "speed_preferences", "group_sessions"] {
+            for table in ["group_remote_dispatches", "group_tasks", "group_message_summaries", "codex_messages", "reasoning_preferences", "speed_preferences", "group_sessions"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE conversation_id=?1"), [conversation])
                     .map_err(|e| e.to_string())?;
             }

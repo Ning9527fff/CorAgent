@@ -336,3 +336,35 @@ export function restoreUserDraft(source: string): RestoredUserDraft {
   const text = withoutAttachments.replace(/(?:\r?\n){3,}/g, "\n\n").trim();
   return { text, reply, droppedAttachments };
 }
+
+export interface RemoteUserMessageDisplay {
+  sender: string | null;
+  text: string;
+}
+
+/** 仅拆分群聊远端用户消息开头由同步层写入的一次 `[@handle] ` 系统前缀。 */
+export function parseRemoteUserMessage(
+  message: { id: string; role: string; text: string; agent?: string },
+  isGroup: boolean,
+): RemoteUserMessageDisplay {
+  if (
+    !isGroup
+    || message.role !== "user"
+    || !message.id.startsWith("remote:")
+    || !message.agent?.startsWith("@")
+  ) {
+    return { sender: null, text: message.text };
+  }
+  const sender = message.agent.slice(1).trim();
+  if (!sender || sender.includes("/")) {
+    return { sender: null, text: message.text };
+  }
+  const prefix = `[@${sender}] `;
+  if (!message.text.startsWith(prefix)) {
+    return { sender: null, text: message.text };
+  }
+  return {
+    sender,
+    text: message.text.slice(prefix.length),
+  };
+}

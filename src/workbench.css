@@ -441,7 +441,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .message-file-citation-action { display: inline-flex; align-items: center; gap: 4px; padding: 5px 9px; border: 1px solid #cbd5e1; border-radius: 7px; background: #ffffff; color: #334155; font-size: 12px; line-height: 1; cursor: pointer; transition: border-color 140ms, background 140ms, color 140ms; }
 .message-file-citation-action:hover { border-color: #94a3b8; background: #f8fafc; color: #0f172a; }
 .message-body blockquote { border-left: 2px solid #94a3b8; margin: 0 0 8px; padding: 4px 10px; color: #475569; font-size: 14px; background: #f1f5f9; }
-.system-message { display: flex; gap: 12px; align-items: center; justify-content: center; font-size: 13px; color: #64748b; width: 100%; max-width: 600px; margin: 10px auto 22px; }
+.system-message { white-space: pre-line; overflow-wrap: anywhere; display: flex; gap: 12px; align-items: center; justify-content: center; font-size: 13px; color: #64748b; width: 100%; max-width: 600px; margin: 10px auto 22px; }
 .system-message > span { height: 1px; background: #e2e8f0; max-width: 85px; flex: 1; }
 .system-message + .system-message { margin-top: -10px; margin-bottom: 12px; }
 .panel-tool pre { font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; color: #334155; }

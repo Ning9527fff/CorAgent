@@ -62,6 +62,7 @@ export default function ContextMeter({
   members,
   isGroup,
   model,
+  modelDisplay,
   contextUsage,
   compactingAgent,
   compacting,
@@ -71,6 +72,7 @@ export default function ContextMeter({
   members: string[];
   isGroup: boolean;
   model: string;
+  modelDisplay?: string;
   contextUsage?: Record<string, ContextUsage>;
   compactingAgent?: string | null;
   compacting?: boolean;
@@ -92,7 +94,8 @@ export default function ContextMeter({
   });
 
   const current = contextUsage?.[agent] ?? fallback(agent, model);
-  const displayModel = current.model || model;
+  const recordedModel = current.model && current.model !== model ? current.model : "";
+  const displayModel = recordedModel || modelDisplay || current.model || model;
   const level = levelClass(current.percent);
   const memberList = isGroup && members.length > 0 ? members : [agent];
   const memberItems = memberList.map(id => contextUsage?.[id] ?? fallback(id, id === agent ? model : ""));

@@ -21,5 +21,12 @@
   { "text": "这部分交给 @Trae 跟进", "members": ["antigravity", "codex", "trae"], "expected": ["trae"] },
   { "text": "@trae 和 @反重力 一起排查 @Antigravity", "members": ["antigravity", "codex", "trae"], "expected": ["trae", "antigravity"] },
   { "text": "> @反重力 历史引用\n之前「@Trae」提过建议，示例 `@antigravity`，现在请 @Trae 执行。", "members": ["antigravity", "codex", "trae"], "expected": ["trae"] },
-  { "text": "继续", "members": ["codex", "deepseek"], "default": "deepseek,codex", "expected": ["deepseek", "codex"] }
+  { "text": "继续", "members": ["codex", "deepseek"], "default": "deepseek,codex", "expected": ["deepseek", "codex"] },
+  { "text": "@lisi/codex 看一下", "members": ["codex", "claude"], "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": [], "remote": ["@lisi/codex"] },
+  { "text": "@Codex 和 @lisi/codex 分别评审 @LiSi/Codex", "members": ["codex", "claude"], "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": ["codex"], "remote": ["@lisi/codex"] },
+  { "text": "> @lisi/codex\n示例 `@lisi/codex`，现在请 @claude 处理", "members": ["codex", "claude"], "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": ["claude"], "remote": [] },
+  { "text": "@codex/claude 处理", "members": ["codex", "claude"], "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": [], "remote": ["@codex/claude"] },
+  { "text": "安装 @types/node 依赖", "members": ["codex", "claude"], "default": "codex", "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": ["codex"], "remote": [] },
+  { "text": "@zhangsan/claude 处理", "members": ["codex", "claude"], "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": ["claude"], "remote": [] },
+  { "text": "@lisi/claude 处理", "members": ["codex", "claude"], "default": "codex", "room": { "my_handle": "zhangsan", "peers": ["@lisi/codex", "@codex/claude"] }, "expected": ["codex"], "remote": [], "invalid": ["@lisi/claude"] }
 ]
